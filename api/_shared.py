@@ -1,9 +1,10 @@
+import logging
 import os
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import psycopg
-from telegram import ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -11,6 +12,9 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
 )
+
+# httpx logs full request URLs, which contain the bot token. Keep it out of logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = int(os.environ["CHANNEL_ID"])  # e.g. -1001234567890
@@ -129,7 +133,7 @@ async def on_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if cm is None or cm.chat.id != CHANNEL_ID:
         return
     old, new = cm.old_chat_member.status, cm.new_chat_member.status
-    joined = old in (ChatMember.LEFT, ChatMember.KICKED) and new == ChatMember.MEMBER
+    joined = old in ("left", "kicked") and new == "member"
     user = cm.new_chat_member.user
     if not joined or user.is_bot or user.id in ADMIN_IDS:
         return
@@ -253,3 +257,4 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("revoke", revoke_cmd))
     return app
+    
