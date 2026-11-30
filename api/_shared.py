@@ -58,6 +58,21 @@ def set_days(user_id: int, name: str, days: int):
         ).fetchone()[0]
 
 
+def set_months(user_id: int, name: str, months: int):
+    """Create or extend a subscription by calendar months. Returns new expiry."""
+    with db() as c:
+        return c.execute(
+            """INSERT INTO subscriptions (user_id, name, expires_at)
+               VALUES (%s, %s, now() + make_interval(months => %s))
+               ON CONFLICT (user_id) DO UPDATE
+               SET name = EXCLUDED.name,
+                   expires_at = GREATEST(COALESCE(subscriptions.expires_at, now()), now())
+                                + make_interval(months => %s)
+               RETURNING expires_at""",
+            (user_id, name, months, months),
+        ).fetchone()[0]
+
+
 def set_lifetime(user_id: int, name: str):
     with db() as c:
         c.execute(
@@ -148,8 +163,8 @@ async def on_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     markup = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("30 days", callback_data=f"s:{uid}:30"),
-                InlineKeyboardButton("60 days", callback_data=f"s:{uid}:60"),
+                InlineKeyboardButton("3 Months", callback_data=f"s:{uid}:M3"),
+                InlineKeyboardButton("6 Months", callback_data=f"s:{uid}:M6"),
             ],
             [
                 InlineKeyboardButton("Lifetime", callback_data=f"s:{uid}:L"),
@@ -180,7 +195,10 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if parts[2] == "L":
             set_lifetime(uid, name)
             result = "Lifetime"
-        else:
+        elif parts[2].startswith("M"):
+            months = int(parts[2][1:])
+            result = f"{months} months, expires {fmt(set_months(uid, name, months))}"
+        else:  # old day-based buttons from earlier messages
             result = f"{parts[2]} days, expires {fmt(set_days(uid, name, int(parts[2])))}"
         await q.edit_message_text(f"Saved: {name} (ID {uid})\nPlan: {result}")
     elif parts[0] == "k":
@@ -198,7 +216,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "Owner commands:\n"
             "/list - subscribers and expiry\n"
-            "/add <user_id> <days|life> - add manually\n"
+            "/add <user_id> <3m|6m|life> - add manually\n"
             "/revoke <user_id> - remove now\n\n"
             "When someone joins the channel, I'll message you here."
         )
@@ -225,11 +243,14 @@ async def add_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if plan in ("life", "lifetime"):
             set_lifetime(uid, str(uid))
             await update.message.reply_text(f"{uid}: Lifetime")
+        elif plan.endswith("m"):
+            exp = set_months(uid, str(uid), int(plan[:-1]))
+            await update.message.reply_text(f"{uid}: expires {fmt(exp)}")
         else:
             exp = set_days(uid, str(uid), int(plan))
             await update.message.reply_text(f"{uid}: expires {fmt(exp)}")
     except (IndexError, ValueError):
-        await update.message.reply_text("Usage: /add <user_id> <days|life>")
+        await update.message.reply_text("Usage: /add <user_id> <3m|6m|life>")
 
 
 async def revoke_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -257,4 +278,4 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("revoke", revoke_cmd))
     return app
-    
+        
