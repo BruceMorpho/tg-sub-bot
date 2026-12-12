@@ -163,6 +163,7 @@ async def on_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     markup = InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton("1 Month", callback_data=f"s:{uid}:M1"),
                 InlineKeyboardButton("3 Months", callback_data=f"s:{uid}:M3"),
                 InlineKeyboardButton("6 Months", callback_data=f"s:{uid}:M6"),
             ],
