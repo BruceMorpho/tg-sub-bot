@@ -1,6 +1,9 @@
+import html
 import logging
 import os
+import re
 from datetime import datetime, timezone
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import psycopg
@@ -21,6 +24,13 @@ CHANNEL_ID = int(os.environ["CHANNEL_ID"])  # e.g. -1001234567890
 DATABASE_URL = os.environ["DATABASE_URL"]
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()}
 TZ = ZoneInfo(os.environ.get("TZ_NAME", "Asia/Kolkata"))
+
+# Renewal message template. Placeholders: {name} {when} {date}
+RENEW_TEXT = os.environ.get(
+    "RENEW_TEXT",
+    "Hi {name}, unga channel subscription {when} expire aagudhu ({date}). "
+    "Continue panna renew pannunga, payment panni reply pannunga.",
+)
 
 
 # ---------------------------------------------------------------- database
@@ -112,6 +122,19 @@ def all_users():
         ).fetchall()
 
 
+def expiring_soon(days: int = 3):
+    """Read-only: subscriptions that expire within the next `days` days."""
+    with db() as c:
+        return c.execute(
+            """SELECT user_id, name, expires_at FROM subscriptions
+               WHERE expires_at IS NOT NULL
+                 AND expires_at >= now()
+                 AND expires_at < now() + make_interval(days => %s)
+               ORDER BY expires_at""",
+            (days,),
+        ).fetchall()
+
+
 # ----------------------------------------------------------------- helpers
 def fmt(exp) -> str:
     if exp is None:
@@ -124,18 +147,68 @@ def display_name(user) -> str:
     return f"{name} (@{user.username})" if user.username else name
 
 
+def username_of(name):
+    m = re.search(r"\(@(\w+)\)\s*$", name or "")
+    return m.group(1) if m else None
+
+
+def plain_name(name):
+    return re.sub(r"\s*\(@\w+\)\s*$", "", name or "").strip() or "there"
+
+
+def renewal_text(name, exp) -> str:
+    left = (exp.astimezone(TZ).date() - datetime.now(TZ).date()).days
+    when = "innaiku" if left <= 0 else ("naalaiku" if left == 1 else f"{left} naal-la")
+    date = exp.astimezone(TZ).strftime("%d %b %Y")
+    try:
+        return RENEW_TEXT.format(name=plain_name(name), when=when, date=date)
+    except Exception:  # bad RENEW_TEXT env (e.g. stray braces) must never break alerts
+        return f"Hi {plain_name(name)}, your subscription expires {date}. Please renew."
+
+
 async def remove_from_channel(bot, user_id: int):
     """Kick, then unban so the user can rejoin later via a new link."""
     await bot.ban_chat_member(CHANNEL_ID, user_id)
     await bot.unban_chat_member(CHANNEL_ID, user_id, only_if_banned=True)
 
 
-async def notify_admins(bot, text: str, markup=None):
+async def notify_admins(bot, text: str, markup=None, parse_mode=None):
     for aid in ADMIN_IDS:
         try:
-            await bot.send_message(aid, text, reply_markup=markup)
+            await bot.send_message(aid, text, reply_markup=markup, parse_mode=parse_mode)
         except Exception as e:
             print(f"notify {aid} failed: {e}")
+
+
+async def send_expiry_alerts(bot, rows):
+    """One separate message per expiring user, with renewal text + buttons."""
+    for uid, name, exp in rows:
+        text = renewal_text(name, exp)
+        msg = (
+            f"<b>Expiring</b>\n{html.escape(name or str(uid))}\n"
+            f"ID: <code>{uid}</code>\nExpires: {fmt(exp)}\n\n"
+            f"<b>Renewal message:</b>\n<code>{html.escape(text)}</code>"
+        )
+        via_bot = InlineKeyboardButton("Send via bot", callback_data=f"r:{uid}")
+        uname = username_of(name)
+        if uname:
+            open_btn = InlineKeyboardButton(
+                "Open chat with message",
+                url=f"https://t.me/{uname}?text={quote(text, safe='')}",
+            )
+        else:
+            open_btn = InlineKeyboardButton("Open chat", url=f"tg://user?id={uid}")
+        full = InlineKeyboardMarkup([[open_btn], [via_bot]])
+        basic = InlineKeyboardMarkup([[via_bot]])
+        for aid in ADMIN_IDS:
+            try:
+                await bot.send_message(aid, msg, reply_markup=full, parse_mode="HTML")
+            except Exception as e:
+                print(f"alert {uid} -> {aid} failed, retrying without link: {e}")
+                try:
+                    await bot.send_message(aid, msg, reply_markup=basic, parse_mode="HTML")
+                except Exception as e2:
+                    print(f"alert {uid} -> {aid} failed: {e2}")
 
 
 def is_admin(update: Update) -> bool:
@@ -202,6 +275,18 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:  # old day-based buttons from earlier messages
             result = f"{parts[2]} days, expires {fmt(set_days(uid, name, int(parts[2])))}"
         await q.edit_message_text(f"Saved: {name} (ID {uid})\nPlan: {result}")
+    elif parts[0] == "r":
+        row = get_row(uid)
+        if not row or row[1] is None:
+            await q.message.reply_text(f"{uid}: no active expiry found.")
+            return
+        try:
+            await ctx.bot.send_message(uid, renewal_text(row[0], row[1]))
+            await q.message.reply_text(f"Renewal message sent to {name}.")
+        except Exception:
+            await q.message.reply_text(
+                f"Couldn't send to {name}. They haven't started the bot. Use Open chat instead."
+            )
     elif parts[0] == "k":
         try:
             await remove_from_channel(ctx.bot, uid)
@@ -217,6 +302,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "Owner commands:\n"
             "/list - subscribers and expiry\n"
+            "/expiring [days] - who expires soon (default 3)\n"
             "/add <user_id> <3m|6m|life> - add manually\n"
             "/revoke <user_id> - remove now\n\n"
             "When someone joins the channel, I'll message you here."
@@ -234,6 +320,20 @@ async def list_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     lines = [f"{n or uid} ({uid}) - {fmt(exp)}" for uid, n, exp in rows]
     await update.message.reply_text("\n".join(lines))
+
+
+async def expiring_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    try:
+        days = int(ctx.args[0]) if ctx.args else 3
+    except ValueError:
+        days = 3
+    rows = expiring_soon(days)
+    if not rows:
+        await update.message.reply_text(f"No subscriptions expiring in the next {days} day(s).")
+        return
+    await send_expiry_alerts(ctx.bot, rows)
 
 
 async def add_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -273,10 +373,11 @@ async def revoke_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def build_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).updater(None).build()
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[sk]:"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skr]:"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("list", list_cmd))
+    app.add_handler(CommandHandler("expiring", expiring_cmd))
     app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("revoke", revoke_cmd))
     return app
-        
+    
