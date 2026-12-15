@@ -6,11 +6,13 @@ from http.server import BaseHTTPRequestHandler
 from telegram import Bot
 
 try:
-    from _shared import (BOT_TOKEN, delete_user, expired_users, notify_admins,
-                         remove_from_channel)
+    from _shared import (BOT_TOKEN, delete_user, expired_users, expiring_soon,
+                         notify_admins, remove_from_channel, send_expiry_alerts)
 except ImportError:
-    from api._shared import (BOT_TOKEN, delete_user, expired_users, notify_admins,
-                             remove_from_channel)
+    from api._shared import (BOT_TOKEN, delete_user, expired_users, expiring_soon,
+                             notify_admins, remove_from_channel, send_expiry_alerts)
+
+REMIND_DAYS = int(os.environ.get("REMIND_DAYS", "3"))
 
 
 async def run():
@@ -32,6 +34,14 @@ async def run():
             if failed:
                 text += "\n\nFailed (will retry tomorrow):\n" + "\n".join(failed)
             await notify_admins(bot, text)
+
+        # Reminders are read-only and must never break the removal flow above.
+        try:
+            soon = expiring_soon(REMIND_DAYS)
+            if soon:
+                await send_expiry_alerts(bot, soon)
+        except Exception as e:
+            print(f"expiry reminders failed: {e}")
     return {"removed": removed, "failed": failed}
 
 
@@ -48,4 +58,4 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(result).encode())
-      
+        
