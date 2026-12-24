@@ -556,10 +556,10 @@ async def channel_title(bot):
     return chat.title
 
 
-def receipt_buttons(uid, name, text):
+def receipt_buttons(uid, name, text, copy_label="Copy receipt"):
     rows = []
     if len(text) <= 256:
-        rows.append([InlineKeyboardButton("Copy receipt", api_kwargs={"copy_text":{"text":text}})])
+        rows.append([InlineKeyboardButton(copy_label, api_kwargs={"copy_text":{"text":text}})])
     rows.append([chat_button("Open user chat", uid, name, text)])
     return InlineKeyboardMarkup(rows)
 
@@ -858,6 +858,22 @@ async def show_subscriber(message, uid, edit=False):
     await render(message, text, plan_buttons(uid, token), edit)
 
 
+async def show_renewal_reminder(message, bot, uid):
+    row = get_row(uid)
+    if not row or row[1] is None:
+        await render(message,"No timed subscription found.",InlineKeyboardMarkup([[back()]]),True)
+        return
+    name,expiry = row
+    text = renewal_text(name or str(uid),expiry,await channel_title(bot))
+    controls = receipt_buttons(uid,name or str(uid),text,copy_label="Copy reminder")
+    rows = [*controls.inline_keyboard,[back()]]
+    try:
+        await render(message,text,InlineKeyboardMarkup(rows),True)
+    except BadRequest:
+        # Telegram may reject a profile link for a user with privacy restrictions.
+        await render(message,text,InlineKeyboardMarkup([[back()]]),True)
+
+
 async def direct_remove(message, bot, uid, token, edit=False):
     removed = await remove_now(bot, uid, token)
     text = (f"✅ Removed member {uid}." if removed
@@ -896,7 +912,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             buttons = [
                 [
                     InlineKeyboardButton(
-                        f"Review {str(name or uid)[:34]}", callback_data=f"u:{uid}"
+                        f"Remind {str(name or uid)[:34]}", callback_data=f"w:{uid}"
                     )
                 ]
                 for uid, name, _ in rows[:PAGE_SIZE]
@@ -989,6 +1005,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await q.message.reply_text(text)
         else:
             await q.message.reply_text("This receipt is no longer available. Open the current subscription first.")
+        return
+    if action == "w":
+        await show_renewal_reminder(q.message,ctx.bot,uid)
         return
     if action == "u":
         await show_subscriber(q.message, uid, True)
@@ -1277,7 +1296,7 @@ class CachedIdentityBot(ExtBot):
 def build_app() -> Application:
     app = Application.builder().bot(CachedIdentityBot(BOT_TOKEN)).updater(None).build()
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunxt]:"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunxtw]:"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("find", find_cmd))
