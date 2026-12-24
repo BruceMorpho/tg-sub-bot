@@ -1,0 +1,392 @@
+"""Local integration tests: real disposable Postgres, mocked Telegram network."""
+
+import asyncio
+import io
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import psycopg
+import pytest
+
+os.environ.update(
+    BOT_TOKEN="12345:TEST_TOKEN_ONLY",
+    CHANNEL_ID="-1001234567890",
+    DATABASE_URL="postgresql://unused",
+    ADMIN_IDS="42",
+    WEBHOOK_SECRET="test-secret",
+    CRON_SECRET="test-cron-secret",
+    TZ_NAME="Asia/Kolkata",
+)
+from api import _shared as bot  # noqa: E402
+from api import index, webhook, cron  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def database(tmp_path_factory):
+    # Only a locally hosted, explicitly named disposable CI database is accepted.
+    supplied = os.environ.get("TEST_DATABASE_URL")
+    server = None
+    if supplied:
+        cfg = psycopg.conninfo.conninfo_to_dict(supplied)
+        assert (
+            cfg.get("host") in ("localhost", "127.0.0.1")
+            and cfg.get("dbname") == "bot_test"
+        )
+        uri = supplied
+    else:
+        import pgserver
+
+        server = pgserver.get_server(
+            tmp_path_factory.mktemp("postgres"), cleanup_mode="stop"
+        )
+        uri = server.get_uri()
+    bot.DATABASE_URL = uri
+    bot._ready = False
+    yield uri
+    if server is not None:
+        server.cleanup()
+
+
+@pytest.fixture
+def clean(database):
+    with bot.db() as conn:
+        conn.execute(
+            "TRUNCATE subscriptions,tgsub1_pending_subscriptions,tgsub1_subscription_actions,tgsub1_removal_requests,tgsub1_subscription_backups"
+        )
+
+
+def test_admin_menu_and_private_chat_guard():
+    labels = [b.text for row in bot.menu().inline_keyboard for b in row]
+    assert any("Pending" in b for b in labels)
+    assert any("Backups" in b for b in labels)
+    assert all(
+        len(b.callback_data.encode()) <= 64
+        for row in bot.menu().inline_keyboard
+        for b in row
+    )
+    assert bot.is_admin(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=42),
+            effective_chat=SimpleNamespace(type="private"),
+        )
+    )
+    assert not bot.is_admin(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=42),
+            effective_chat=SimpleNamespace(type="group"),
+        )
+    )
+    assert not bot.is_admin(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=43),
+            effective_chat=SimpleNamespace(type="private"),
+        )
+    )
+
+
+@pytest.mark.usefixtures("clean")
+def test_pending_and_reminder():
+    token, notified, pending = bot.record_pending(101, "Fresh member")
+    assert pending and not notified and token.startswith("j")
+    same, _, _ = bot.record_pending(101, "Fresh member")
+    assert same == token and bot.pending_count() == 1
+    fake = SimpleNamespace(send_message=AsyncMock())
+    assert asyncio.run(bot.send_pending_reminder(fake)) == 1
+    fake.send_message.assert_awaited_once()
+    assert "1 channel member" in fake.send_message.call_args.args[1]
+    assert bot.stats()[0] == 0 and "Total: 0" in bot.dashboard_text()
+    bot.pending_notified(101, token)
+    assert bot.record_pending(101, "Fresh member")[1]
+    bot.clear_pending(101)
+    assert bot.pending_count() == 0
+    assert not bot.apply_plan(101, "Fresh member", "M1", token)[0]
+
+
+@pytest.mark.usefixtures("clean")
+def test_duplicate_approval_is_atomic():
+    token, _, _ = bot.record_pending(102, "Example subscriber")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda _: bot.apply_plan(102, "Example subscriber", "M1", token),
+                range(2),
+            )
+        )
+    assert sum(r[0] for r in results) == 1
+    assert results[0][1] == results[1][1]
+    assert bot.pending_count() == 0 and bot.stats()[0] == 1
+    first = bot.get_row(102)[1]
+    assert not bot.apply_plan(102, "Example subscriber", "M6", token)[0]
+    assert bot.get_row(102)[1] == first
+    assert bot.apply_plan(102, "Example subscriber", "M1", bot.new_action())[1] > first
+
+
+@pytest.mark.usefixtures("clean")
+def test_lifetime_never_downgraded_and_plan_validation():
+    bot.apply_plan(103, "Lifetime member", "L", bot.new_action())
+    assert bot.apply_plan(103, "Lifetime member", "M1", bot.new_action())[1] is None
+    assert bot.get_row(103)[1] is None
+    for bad in ("M0", "-10", "0", "M9999", "blah"):
+        with pytest.raises(ValueError):
+            bot.parse_plan(bad)
+
+
+@pytest.mark.usefixtures("clean")
+def test_removal_requires_confirmation_and_invalidates_if_renewed():
+    bot.apply_plan(104, "Member", "M1", bot.new_action())
+    first = bot.request_removal(104)
+    tg = SimpleNamespace(ban_chat_member=AsyncMock(), unban_chat_member=AsyncMock())
+    assert not asyncio.run(bot.confirm_removal(tg, 104, "invalid"))
+    bot.apply_plan(104, "Member", "M1", bot.new_action())
+    assert not asyncio.run(bot.confirm_removal(tg, 104, first))
+    tg.ban_chat_member.assert_not_awaited()
+    second = bot.request_removal(104)
+    assert asyncio.run(bot.confirm_removal(tg, 104, second))
+    assert not asyncio.run(bot.confirm_removal(tg, 104, second))
+    tg.ban_chat_member.assert_awaited_once_with(bot.CHANNEL_ID, 104)
+    assert bot.get_row(104) is None
+
+
+@pytest.mark.usefixtures("clean")
+def test_cron_rechecks_expiry_and_keeps_lifetime():
+    tg = SimpleNamespace(ban_chat_member=AsyncMock(), unban_chat_member=AsyncMock())
+    bot.apply_plan(105, "Member", "M1", bot.new_action())
+    bot.apply_plan(106, "Lifetime", "L", bot.new_action())
+    assert not asyncio.run(bot.remove_if_expired(tg, 105))
+    assert not asyncio.run(bot.remove_if_expired(tg, 106))
+    with bot.db() as c:
+        c.execute(
+            "UPDATE subscriptions SET expires_at=now()-interval '1 day' WHERE user_id=105"
+        )
+    assert asyncio.run(bot.remove_if_expired(tg, 105))
+    assert bot.get_row(105) is None and bot.get_row(106)
+
+
+@pytest.mark.usefixtures("clean")
+def test_snapshot_is_daily_and_before_removal():
+    bot.apply_plan(107, "Member", "M1", bot.new_action())
+    bot.record_pending(108, "Pending")
+    bot.backup_daily()
+    date, snapshot = bot.latest_backup()
+    assert len(snapshot["subscriptions"]) == 1 and len(snapshot["pending"]) == 1
+    bot.apply_plan(109, "Another", "L", bot.new_action())
+    bot.backup_daily()
+    assert bot.latest_backup() == (date, snapshot)
+    assert bot.csv_safe("=1+1") == "'=1+1"
+
+
+@pytest.mark.usefixtures("clean")
+def test_pagination_out_of_range_and_member_details():
+    bot.apply_plan(110, "Member", "M1", bot.new_action())
+    assert bot.users_page(999)[0][0][0] == 110
+    message = SimpleNamespace(reply_text=AsyncMock(), edit_text=AsyncMock())
+    asyncio.run(bot.send_list_page(message, 999))
+    assert "Page 1/1" in message.reply_text.call_args.args[0]
+    asyncio.run(bot.show_subscriber(message, 110))
+    assert "Plan: 1 month" in message.reply_text.call_args.args[0]
+
+
+def make_handler(secret="test-secret", body=b'{"update_id": 1}'):
+    request = index.handler.__new__(index.handler)
+    request.path = "/api/webhook"
+    request.headers = {
+        "X-Telegram-Bot-Api-Secret-Token": secret,
+        "Content-Length": str(len(body)),
+    }
+    request.rfile = io.BytesIO(body)
+    request._reply = Mock()
+    return request
+
+
+def test_webhook_returns_failure_for_retry_and_alerts(monkeypatch):
+    monkeypatch.setattr(
+        index, "process", AsyncMock(side_effect=RuntimeError("sensitive details"))
+    )
+    alert = AsyncMock()
+    monkeypatch.setattr(index, "report_failure", alert)
+    handler = make_handler()
+    handler.do_POST()
+    handler._reply.assert_called_once_with(503)
+    alert.assert_awaited_once()
+    handler = make_handler("wrong")
+    handler.do_POST()
+    handler._reply.assert_called_once_with(403)
+    handler = make_handler(body=b"not JSON")
+    handler.do_POST()
+    handler._reply.assert_called_once_with(400)
+    monkeypatch.setattr(index, "WEBHOOK_SECRET", "")
+    handler = make_handler("")
+    handler.do_POST()
+    handler._reply.assert_called_once_with(403)
+
+
+def test_ptb_handler_errors_propagate(monkeypatch):
+    async def fake_update(_):
+        app.bot_data["processing_errors"] = [ValueError("test")]
+
+    app = SimpleNamespace(
+        initialize=AsyncMock(),
+        shutdown=AsyncMock(),
+        process_update=fake_update,
+        bot=Mock(),
+        bot_data={},
+    )
+    monkeypatch.setattr(webhook, "build_app", lambda: app)
+    monkeypatch.setattr(webhook.Update, "de_json", lambda data, b: object())
+    with pytest.raises(ValueError):
+        asyncio.run(webhook.process({"update_id": 1}))
+    app.shutdown.assert_awaited_once()
+
+
+def test_preview_cannot_run_cron_or_reset_webhook(monkeypatch):
+    monkeypatch.setenv("VERCEL_ENV", "preview")
+    for path in ("/api/cron", "/api/setup?key=test-secret"):
+        req = make_handler()
+        req.path = path
+        req.headers["Authorization"] = "Bearer test-cron-secret"
+        req.do_GET()
+        assert req._reply.call_args.args[0] == (404 if "/api/setup" in path else 403)
+
+
+def test_app_registers_expected_callbacks():
+    app = bot.build_app()
+    patterns = [h.pattern for h in app.handlers[0] if getattr(h, "pattern", None)]
+    for tag in ("d:home", "n:0", "u:1", "x:1:abc", "s:1:M1:abc", "p:0", "r:1", "k:1"):
+        assert any(p.match(tag) for p in patterns), tag
+
+
+def test_plan_menu_has_only_requested_buttons():
+    buttons = [b for row in bot.plan_buttons(123, "abc").inline_keyboard for b in row]
+    assert [b.text for b in buttons] == [
+        "1 Month", "3 Months", "6 Months", "Lifetime", "Remove now"
+    ]
+    assert buttons[-1].callback_data == "k:123:abc"
+
+
+@pytest.mark.usefixtures("clean")
+def test_remove_now_one_tap_is_idempotent():
+    bot.apply_plan(201, "Member", "M1", bot.new_action())
+    tg = SimpleNamespace(ban_chat_member=AsyncMock(), unban_chat_member=AsyncMock())
+    message = SimpleNamespace(chat_id=42, message_id=12, edit_text=AsyncMock())
+    q = SimpleNamespace(data="k:201:abc", answer=AsyncMock(), message=message)
+    update = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=42),
+                             effective_chat=SimpleNamespace(type="private"))
+    ctx = SimpleNamespace(bot=tg)
+    asyncio.run(bot.on_button(update, ctx))
+    tg.ban_chat_member.assert_awaited_once_with(bot.CHANNEL_ID, 201)
+    assert bot.get_row(201) is None
+    assert "Removed member" in message.edit_text.call_args.args[0]
+    assert message.edit_text.call_args.kwargs["reply_markup"] is None
+    bot.apply_plan(201, "Member", "M1", bot.new_action())
+    asyncio.run(bot.on_button(update, ctx))
+    tg.ban_chat_member.assert_awaited_once()
+    assert bot.get_row(201) is not None
+
+
+@pytest.mark.usefixtures("clean")
+def test_approval_uses_stored_member_name_without_telegram_lookup():
+    token, _, _ = bot.record_pending(202, "New Member (@new_member)")
+    message = SimpleNamespace(chat_id=42, message_id=13, edit_text=AsyncMock())
+    q = SimpleNamespace(data=f"s:202:M1:{token}", answer=AsyncMock(), message=message)
+    update = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=42),
+                             effective_chat=SimpleNamespace(type="private"))
+    tg = SimpleNamespace(get_chat_member=AsyncMock())
+    asyncio.run(bot.on_button(update, SimpleNamespace(bot=tg)))
+    tg.get_chat_member.assert_not_awaited()
+    assert bot.get_row(202)[0] == "New Member (@new_member)"
+    assert "Saved:" in message.edit_text.call_args.args[0]
+
+
+def test_expired_callback_ack_does_not_drop_action():
+    from telegram.error import BadRequest
+    q = SimpleNamespace(answer=AsyncMock(side_effect=BadRequest("Query is too old and response timeout expired or query ID is invalid")))
+    asyncio.run(bot.answer_callback(q))
+
+
+def test_cached_bot_identity_no_additional_network(monkeypatch):
+    from telegram import User
+    b = bot.CachedIdentityBot(bot.BOT_TOKEN)
+    identity = User(12345,"Test bot",True,username="example_bot")
+    monkeypatch.setattr(bot,"_bot_identity",(bot.BOT_TOKEN,bot.time.monotonic(),identity.to_dict()))
+    assert asyncio.run(b.get_me()).id == 12345
+    assert b.bot.username == "example_bot"
+
+
+@pytest.mark.usefixtures("clean")
+def test_receipt_prepares_dates_never_dms_subscriber(monkeypatch):
+    monkeypatch.setattr(bot,"_channel_title",None)
+    action=bot.new_action()
+    bot.apply_plan(301,"Member","M1",action)
+    tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
+    outcome,text,name=asyncio.run(bot.prepare_receipt(tg,301,action))
+    assert outcome=="ready"
+    assert "Example channel" in text and "Activated:" in text and "Start:" in text and "Expiry:" in text
+    tg.send_message.assert_not_awaited()
+    assert any("copy_text" in x.to_dict() for row in bot.receipt_buttons(301,name,text).inline_keyboard for x in row)
+    bot.apply_plan(301,"Member","M1",bot.new_action())
+    assert asyncio.run(bot.prepare_receipt(tg,301,action))[0]=="changed"
+    tg.send_message.assert_not_awaited()
+
+
+def test_legacy_migration_preserves_all_470_existing_rows(database,monkeypatch):
+    # Real local disposable PostgreSQL fixture only; no production access.
+    schema = "legacy_upgrade_safety_test"
+    with psycopg.connect(database,autocommit=True) as c:
+        c.execute(f"CREATE SCHEMA {schema}")
+    uri=psycopg.conninfo.make_conninfo(database,options=f"-csearch_path={schema}")
+    with psycopg.connect(uri,autocommit=True) as c:
+        c.execute("CREATE TABLE subscriptions (user_id BIGINT PRIMARY KEY,name TEXT,expires_at TIMESTAMPTZ)")
+        for n in range(1,471):
+            exp=None if n%4==0 else datetime(2027,1,1,tzinfo=timezone.utc)+timedelta(days=n%30)
+            c.execute("INSERT INTO subscriptions VALUES (%s,%s,%s)",(n,f"Synthetic member {n}",exp))
+        before=c.execute("SELECT user_id,name,expires_at FROM subscriptions ORDER BY user_id").fetchall()
+    monkeypatch.setattr(bot,"DATABASE_URL",uri)
+    monkeypatch.setattr(bot,"_ready",False)
+    with bot.db() as c:
+        after=c.execute("SELECT user_id,name,expires_at FROM subscriptions ORDER BY user_id").fetchall()
+    assert len(before)==470 and after==before
+    assert bot.stats()[0]==470
+    assert bot.stats()[1]==117
+    bot.backup_daily()
+    _,snapshot=bot.latest_backup()
+    assert len(snapshot["subscriptions"])==470
+    with bot.db() as c:
+        assert c.execute("SELECT user_id,name,expires_at FROM subscriptions ORDER BY user_id").fetchall()==before
+
+
+@pytest.mark.usefixtures("clean")
+def test_existing_active_member_rejoins_without_changing_subscription():
+    bot.apply_plan(401,"Returning member","M1",bot.new_action())
+    before=bot.get_row(401)
+    member=SimpleNamespace(is_bot=False,id=401,full_name="Returning member",username=None)
+    cm=SimpleNamespace(chat=SimpleNamespace(id=bot.CHANNEL_ID),
+        old_chat_member=SimpleNamespace(status="left"),
+        new_chat_member=SimpleNamespace(status="member",user=member))
+    tg=SimpleNamespace(send_message=AsyncMock())
+    asyncio.run(bot.on_join(SimpleNamespace(chat_member=cm,update_id=123),SimpleNamespace(bot=tg)))
+    tg.send_message.assert_awaited_once()
+    assert "Existing subscriber rejoined" in tg.send_message.call_args.args[1]
+    assert bot.get_row(401)==before
+    assert bot.pending_count()==0
+
+
+def test_renewal_reminder_is_english_and_has_channel_expiry():
+    exp=datetime.now(timezone.utc)+timedelta(days=3)
+    text=bot.renewal_text("Example (@example) ", exp, "Example Channel")
+    assert "Example Channel" in text and "due to expire" in text and bot.fmt(exp) in text
+    assert "has expired" in bot.renewal_text("Example",datetime.now(timezone.utc)-timedelta(days=1),"Example Channel")
+
+
+def test_admin_commands_are_scoped_not_public(monkeypatch):
+    monkeypatch.setattr(bot,"_command_menu_cache",{})
+    tg=SimpleNamespace(set_my_commands=AsyncMock())
+    asyncio.run(bot.ensure_command_menu(tg,42))
+    calls=tg.set_my_commands.await_args_list
+    admin=next(c for c in calls if getattr(c.kwargs["scope"],"chat_id",None)==42)
+    public=next(c for c in calls if c.kwargs["scope"].type=="default")
+    assert "revoke" in [x.command for x in admin.args[0]]
+    assert [x.command for x in public.args[0]]==["start"]
