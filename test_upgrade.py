@@ -390,3 +390,27 @@ def test_admin_commands_are_scoped_not_public(monkeypatch):
     public=next(c for c in calls if c.kwargs["scope"].type=="default")
     assert "revoke" in [x.command for x in admin.args[0]]
     assert [x.command for x in public.args[0]]==["start"]
+
+
+def test_expiring_review_prepares_reminder_not_plan_actions(monkeypatch):
+    expiry=datetime.now(timezone.utc)+timedelta(days=2)
+    monkeypatch.setattr(bot,"get_row",lambda uid:("Member (@member)",expiry))
+    monkeypatch.setattr(bot,"expiring_soon",lambda days:[(123,"Member (@member)",expiry)])
+    monkeypatch.setattr(bot,"_channel_title",None)
+    tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="First Channel")),send_message=AsyncMock())
+    msg=SimpleNamespace(edit_text=AsyncMock())
+    q=SimpleNamespace(data="d:expiring",answer=AsyncMock(),message=msg)
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(type="private"))
+    ctx=SimpleNamespace(bot=tg)
+    asyncio.run(bot.on_button(update,ctx))
+    buttons=[b for row in msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert buttons[0].callback_data=="w:123" and buttons[-1].callback_data=="d:home"
+    q.data="w:123"
+    asyncio.run(bot.on_button(update,ctx))
+    args=msg.edit_text.call_args
+    assert "First Channel" in args.args[0] and "due to expire" in args.args[0]
+    buttons=[b for row in args.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert buttons[-1].text=="🏠 Menu" and buttons[-1].callback_data=="d:home"
+    assert any(b.text=="Copy reminder" for b in buttons)
+    assert not any(b.callback_data and b.callback_data.startswith(("s:","k:")) for b in buttons)
+    tg.send_message.assert_not_awaited()
