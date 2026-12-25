@@ -535,8 +535,10 @@ def receipt_text(name, exp) -> str:
         return f"Hi {plain_name(name)}, your subscription is active. Expiry: {date}. Thank you!"
 
 
-def detailed_receipt(channel, plan, assigned, start, expiry):
-    return (f"🧾 Subscription Receipt\n\nChannel: {channel}\nPlan: {plan}\n"
+def detailed_receipt(channel, plan, assigned, start, expiry, name):
+    uname = username_of(name)
+    display_name = f"@{uname}" if uname else " ".join(plain_name(name).split())
+    return (f"🧾 Subscription Receipt\n\nChannel: {channel}\nName: {display_name}\nPlan: {plan}\n"
             f"Activated: {fmt(assigned)} ({TZ.key})\nStart: {fmt(start)}\n"
             f"Expiry: {fmt(expiry)}\n\nThank you!")
 
@@ -577,7 +579,8 @@ async def prepare_receipt(bot, uid, token):
         current = c.execute("SELECT name,expires_at FROM subscriptions WHERE user_id=%s",(uid,)).fetchone()
         if not current or current[1] != expiry:
             return "changed", None, None
-        return "ready", detailed_receipt(title,plan,assigned,start,expiry), current[0] or str(uid)
+        name = current[0] or str(uid)
+        return "ready", detailed_receipt(title,plan,assigned,start,expiry,name), name
 
 
 def chat_button(label: str, uid: int, name, text: str) -> InlineKeyboardButton:
