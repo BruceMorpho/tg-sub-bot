@@ -1,45 +1,33 @@
-# Telegram channel subscription bot (GitHub + Vercel)
+# Telegram channel subscription bot (first channel)
 
-Flow:
-1. Someone joins your channel using your invite link.
-2. Bot messages **you only** (no DM to the user): "Who joined, how long?"
-3. You tap **30 days / 60 days / Lifetime / Remove now**.
-4. Daily cron removes anyone whose time is up. Lifetime users are never removed.
+Existing production environment variables, channel, webhook, database and
+daily cron schedule stay unchanged. This upgrade is intended to preserve each
+existing subscription's user ID, name and expiry, including lifetime records.
 
-## 1. Telegram setup
-- Create bot with @BotFather -> `BOT_TOKEN`
-- Add the bot to your channel as **admin** (needs "Ban users" + "Invite users").
-  Being admin is also what makes Telegram send join events to the bot.
-- `CHANNEL_ID`: looks like `-100xxxxxxxxxx`. Easy way: forward a channel post to @RawDataBot.
-- `ADMIN_IDS`: your own Telegram user ID (get it from @userinfobot).
-- Open the bot once and press Start, otherwise it can't message you.
-- Use a **private invite link** for subscribers (not a public @username channel).
+- Admin-only dashboard, paginated subscriber list, pending approvals, find,
+  add/renew, expiring soon, backup/export, settings and private slash commands.
+- New or returning members trigger admin plan buttons. Existing members are not
+  renewed or removed merely by joining. Double taps cannot extend a plan twice.
+- A receipt action prepares English channel name, plan, activation, effective
+  start and expiry times for the admin to send from their own account. Users
+  with public usernames have a prefilled chat link; others can copy the receipt.
+- Expiring subscription reminders are in English and include the channel and
+  expiry time. The existing optional admin-selected Send via bot remains.
+- One-tap removal is an explicit administrator action. The existing scheduled
+  expiry cleanup rechecks the record under a lock and never removes lifetime
+  subscribers. It retains its original daily cron schedule.
+- Daily snapshots are stored in this database, with 14 daily dates retained;
+  keep an independent exported backup for disaster recovery. Error alerts and
+  sanitized timing diagnostics are included.
+- Database initialization adds nullable plan metadata and namespaced tgsub1_
+  auxiliary tables only. It never replaces the subscriptions table, updates
+  existing subscription dates, or connects to the second bot database.
+- Preview deployments cannot process Telegram webhooks or execute cron.
+  There is no webhook re-registration route. No payment integration.
 
-## 2. Database
-Vercel dashboard -> Storage / Marketplace -> **Neon** (free) -> gives `DATABASE_URL`.
-Tables are created automatically.
-
-## 3. Deploy
-1. Push this folder to GitHub.
-2. Vercel -> New Project -> import repo.
-3. Add environment variables (see `.env.example`):
-   `BOT_TOKEN, CHANNEL_ID, DATABASE_URL, ADMIN_IDS, WEBHOOK_SECRET, CRON_SECRET, TZ_NAME`
-4. Deploy, then register the webhook **once** (note `chat_member` in allowed_updates):
-
-```
-curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
-  -H "Content-Type: application/json" \
-  -d '{"url":"https://<your-app>.vercel.app/api/webhook","secret_token":"<WEBHOOK_SECRET>","allowed_updates":["message","callback_query","chat_member"]}'
-```
-
-## 4. Owner commands (optional)
-- `/list` - all subscribers with expiry
-- `/add <user_id> <days|life>` - add manually
-- `/revoke <user_id>` - remove now
-
-## Notes
-- Cron: `vercel.json` runs `/api/cron` daily at 00:00 UTC (05:30 AM IST). On the Hobby plan Vercel may run it any time within that hour.
-- Removal = ban then unban, so the person can rejoin with a new link after renewing.
-- If a removal fails, the user stays in the DB and is retried next day.
-- Anyone who joins is asked about, until you decide. They stay in the channel meanwhile.
-- # tg-sub-bot
+## Verification
+Tests use disposable local PostgreSQL and mocked Telegram, including a
+migration regression with 470 synthetic legacy subscriber records. The
+production database must be backed up and the specific Vercel project and
+database connection verified before merging. Do not manually run the cron
+during the release because it can remove expired channel members.
