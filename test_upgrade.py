@@ -55,7 +55,7 @@ def database(tmp_path_factory):
 def clean(database):
     with bot.db() as conn:
         conn.execute(
-            "TRUNCATE subscriptions,tgsub1_pending_subscriptions,tgsub1_subscription_actions,tgsub1_removal_requests,tgsub1_subscription_backups"
+            "TRUNCATE subscriptions,tgsub1_pending_subscriptions,tgsub1_subscription_actions,tgsub1_removal_requests,tgsub1_subscription_backups,tgsub1_recent_expired"
         )
 
 
@@ -414,3 +414,61 @@ def test_expiring_review_prepares_reminder_not_plan_actions(monkeypatch):
     assert any(b.text=="Copy reminder" for b in buttons)
     assert not any(b.callback_data and b.callback_data.startswith(("s:","k:")) for b in buttons)
     tg.send_message.assert_not_awaited()
+
+
+def test_recent_expired_history_only_successful_expiry_removals(clean):
+    tg = AsyncMock()
+    with bot.db() as c:
+        c.execute("TRUNCATE tgsub1_recent_expired")
+        c.execute("""INSERT INTO subscriptions(user_id,name,expires_at) VALUES
+                     (321,'Recent expiry',now()-interval '2 days'),
+                     (322,'Failed expiry',now()-interval '3 days'),
+                     (323,'Too old',now()-interval '8 days'),
+                     (324,'Active',now()+interval '1 day')""")
+    assert asyncio.run(bot.remove_if_expired(tg,321))
+    assert not asyncio.run(bot.remove_if_expired(tg,321))
+    failing_tg = AsyncMock()
+    failing_tg.ban_chat_member.side_effect = RuntimeError("Telegram test failure")
+    with pytest.raises(RuntimeError):
+        asyncio.run(bot.remove_if_expired(failing_tg,322))
+    assert bot.get_row(322) is not None
+    assert asyncio.run(bot.remove_if_expired(tg,323))
+    assert not asyncio.run(bot.remove_if_expired(tg,324))
+    rows,total,page = bot.recent_expired_page(0)
+    assert total == 1 and page == 0
+    assert rows[0][:2] == (321,"Recent expiry")
+    assert bot.get_row(324) is not None
+    with bot.db() as c:
+        c.execute("""INSERT INTO tgsub1_recent_expired(user_id,name,expires_at)
+                     VALUES (325,'Old history',now()-interval '8 days')""")
+    assert bot.recent_expired_page(0)[1] == 1
+    bot.backup_daily()
+    with bot.db() as c:
+        assert c.execute("SELECT user_id FROM tgsub1_recent_expired ORDER BY user_id").fetchall() == [(321,)]
+    assert any("Recently expired" in b.text for row in bot.menu().inline_keyboard for b in row)
+
+
+def test_recent_expired_admin_list_read_only(clean):
+    with bot.db() as c:
+        c.execute("""INSERT INTO tgsub1_recent_expired(user_id,name,expires_at)
+                     SELECT x,'Example '||x,now()-interval '1 day'
+                     FROM generate_series(1,10) x""")
+    msg = SimpleNamespace(edit_text=AsyncMock())
+    q = SimpleNamespace(data="d:recent_expired:0",answer=AsyncMock(),message=msg)
+    update = SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),
+        effective_chat=SimpleNamespace(type="private"))
+    tg = AsyncMock()
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=tg)))
+    args = msg.edit_text.call_args
+    assert "Recently expired (7 days)" in args.args[0] and "Example 1 —" in args.args[0]
+    buttons = [b for row in args.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert [b.callback_data for b in buttons]==["d:recent_expired:1","d:home"]
+    q.data = "d:recent_expired:1"
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=tg)))
+    args = msg.edit_text.call_args
+    assert "Example 9 —" in args.args[0] and "Example 1 —" not in args.args[0]
+    update.effective_user.id=43
+    msg.edit_text.reset_mock()
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=tg)))
+    msg.edit_text.assert_not_called()
+    tg.send_message.assert_not_called()
