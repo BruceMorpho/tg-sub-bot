@@ -869,12 +869,23 @@ async def show_renewal_reminder(message, bot, uid):
     name,expiry = row
     text = renewal_text(name or str(uid),expiry,await channel_title(bot))
     controls = receipt_buttons(uid,name or str(uid),text,copy_label="Copy reminder")
-    rows = [*controls.inline_keyboard,[back()]]
+    rows = list(controls.inline_keyboard)
+    copy_id = InlineKeyboardButton(f"Copy user ID: {uid}", api_kwargs={"copy_text":{"text":str(uid)}})
+    if not username_of(name):
+        rows.append([copy_id])
+    rows.append([back()])
     try:
         await render(message,text,InlineKeyboardMarkup(rows),True)
     except BadRequest:
-        # Telegram may reject a profile link for a user with privacy restrictions.
-        await render(message,text,InlineKeyboardMarkup([[back()]]),True)
+        # Preserve a usable manual reminder even when Telegram rejects a profile link.
+        # The text is deliberately unchanged so the admin can long-press and copy it.
+        fallback = [[row[0]] for row in controls.inline_keyboard if row[0].text == "Copy reminder"]
+        fallback.extend([[copy_id], [back()]])
+        try:
+            await render(message,text,InlineKeyboardMarkup(fallback),True)
+        except BadRequest:
+            # Some clients/API versions may not support clipboard controls.
+            await render(message,text + f"\n\nUser ID: {uid}\nFind this user in channel members and copy the renewal text manually.",InlineKeyboardMarkup([[back()]]),True)
 
 
 async def direct_remove(message, bot, uid, token, edit=False):
