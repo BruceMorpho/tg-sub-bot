@@ -91,6 +91,9 @@ def db():
                 c.execute("""CREATE TABLE IF NOT EXISTS tgsub1_subscription_backups (
                     backup_date DATE PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     payload JSONB NOT NULL)""")
+                c.execute("""CREATE TABLE IF NOT EXISTS tgsub1_recent_expired (
+                    user_id BIGINT NOT NULL, name TEXT, expires_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (user_id,expires_at))""")
             _ready = True
         except Exception:
             c.close()
@@ -368,12 +371,18 @@ async def remove_if_expired(bot, user_id):
     with db() as c, c.transaction():
         lock_user(c, user_id)
         row = c.execute(
-            "SELECT 1 FROM subscriptions WHERE user_id=%s AND expires_at<now()",
+            "SELECT name,expires_at FROM subscriptions WHERE user_id=%s AND expires_at<now()",
             (user_id,),
         ).fetchone()
         if not row:
             return False
+        # Record only removals confirmed by Telegram; the archive and active-row removal
+        # commit together under the existing per-user lock.
         await remove_from_channel(bot, user_id)
+        c.execute("""INSERT INTO tgsub1_recent_expired(user_id,name,expires_at)
+                     SELECT %s,%s,%s::timestamptz
+                     WHERE %s::timestamptz >= now()-interval '7 days'
+                     ON CONFLICT DO NOTHING""", (user_id,row[0],row[1],row[1]))
         c.execute("DELETE FROM subscriptions WHERE user_id=%s", (user_id,))
         c.execute("DELETE FROM tgsub1_pending_subscriptions WHERE user_id=%s", (user_id,))
         return True
@@ -394,6 +403,7 @@ def backup_daily():
             "DELETE FROM tgsub1_subscription_backups WHERE backup_date < %s - %s",
             (day, BACKUP_DAYS - 1),
         )
+        c.execute("DELETE FROM tgsub1_recent_expired WHERE expires_at < now()-interval '7 days'")
         # Old confirmation records are non-sensitive expiry metadata, not subscriber data.
         c.execute(
             "DELETE FROM tgsub1_removal_requests WHERE created_at < now()-interval '1 day'"
@@ -489,6 +499,19 @@ def expiring_soon(days: int = 3):
                ORDER BY expires_at""",
             (days,),
         ).fetchall()
+
+
+def recent_expired_page(page: int):
+    """Confirmed expiry removals within seven days, independent of active records."""
+    with db() as c:
+        total = c.execute("""SELECT count(*) FROM tgsub1_recent_expired
+                             WHERE expires_at>=now()-interval '7 days'""").fetchone()[0]
+        page = min(max(page, 0), max(0, (total - 1) // PAGE_SIZE))
+        rows = c.execute("""SELECT user_id,name,expires_at FROM tgsub1_recent_expired
+                            WHERE expires_at>=now()-interval '7 days'
+                            ORDER BY expires_at DESC,user_id LIMIT %s OFFSET %s""",
+                         (PAGE_SIZE,page*PAGE_SIZE)).fetchall()
+        return rows,total,page
 
 
 # ----------------------------------------------------------------- helpers
@@ -669,6 +692,7 @@ def menu():
                 InlineKeyboardButton("🕒 Pending approvals", callback_data="n:0"),
                 InlineKeyboardButton("⏳ Expiring soon", callback_data="d:expiring"),
             ],
+            [InlineKeyboardButton("🕘 Recently expired (7 days)", callback_data="d:recent_expired:0")],
             [
                 InlineKeyboardButton("➕ Add / renew", callback_data="d:add"),
                 InlineKeyboardButton("🔎 Find", callback_data="d:find"),
@@ -937,6 +961,24 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 text += "No upcoming expirations."
             buttons.append([back()])
             await render(q.message, text, InlineKeyboardMarkup(buttons), True)
+        elif view == "recent_expired":
+            rows,total,page = recent_expired_page(int(parts[2]) if len(parts)>2 else 0)
+            text = f"🕘 Recently expired (7 days) — {total}\n\n"
+            if rows:
+                for uid,name,exp in rows:
+                    text += f"{str(name or uid)[:100]} — {fmt(exp)}\nID: {uid}\n\n"
+            else:
+                text += "No confirmed expiry removals recorded in the past 7 days. History begins when this feature goes live."
+            buttons = []
+            nav = []
+            if page > 0:
+                nav.append(InlineKeyboardButton("◀ Previous", callback_data=f"d:recent_expired:{page-1}"))
+            if (page+1)*PAGE_SIZE < total:
+                nav.append(InlineKeyboardButton("Next ▶", callback_data=f"d:recent_expired:{page+1}"))
+            if nav:
+                buttons.append(nav)
+            buttons.append([back()])
+            await render(q.message,text,InlineKeyboardMarkup(buttons),True)
         elif view == "add":
             await render(
                 q.message,
