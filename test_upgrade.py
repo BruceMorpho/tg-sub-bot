@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import unquote
 
 import psycopg
 import pytest
@@ -589,7 +590,7 @@ def test_renewal_once_per_expiry_only_consented_and_contact_button():
     assert "Plan: 1 month" in args.args[1] and "Expiry:" in args.args[1]
     btn=args.kwargs["reply_markup"].inline_keyboard[0][0]
     assert btn.text=="Contact Admin"
-    assert btn.url=="https://t.me/ExampleOwner?text=I%20want%20to%20renew%20my%20subscription."
+    assert unquote(btn.url)=="https://t.me/ExampleOwner?text=Hi, I want to renew my plan.\n\nChannel: Example Channel\nPlan: 1 month\nExpiry: "+bot.fmt(exp).split(",")[0]
     asyncio.run(mm.send_renewal_notices(tg,"Example Channel",budget=8))
     tg.send_message.assert_awaited_once()
     with bot.db() as c:
@@ -660,7 +661,25 @@ def test_winston_compact_member_menu_receipts_and_commands(monkeypatch):
     assert msg.reply_text.call_args.args[0]=="Welcome to Winston, Alex.\n\nManage your membership with ease."
     kb=msg.reply_text.call_args.kwargs["reply_markup"].inline_keyboard
     assert [[b.text for b in r] for r in kb]==[["My Subscription","Expiry Date"],["My Receipt","Renew Plan"]]
-    assert kb[1][1].url=="https://t.me/ExampleOwner?text=I%20want%20to%20renew%20my%20subscription."
+    assert kb[1][1].callback_data=="mb:renew"
+    chooser_text,chooser=asyncio.run(mm.renewal_menu(701,tg))
+    assert chooser_text=="Choose your renewal plan."
+    assert [[b.text for b in r] for r in chooser.inline_keyboard]==[["1 Month · ₹199","3 Months · ₹399"],["6 Months · ₹599","Lifetime · ₹1,299"],["Back"]]
+    assert chooser.inline_keyboard[2][0].callback_data=="mb:home"
+    with bot.db() as c:
+        expiry=c.execute("SELECT expires_at FROM subscriptions WHERE user_id=701").fetchone()[0]
+    assert unquote(chooser.inline_keyboard[0][0].url)=="https://t.me/ExampleOwner?text=Hi, I want to renew my plan.\n\nChannel: Example channel\nCurrent Plan: 1 month\nExpiry: "+bot.fmt(expiry).split(",")[0]+"\nRenew for: 1 Month\nPrice: ₹199"
+    _,lifetime=asyncio.run(mm.renewal_menu(702,tg))
+    assert "Current Plan: Lifetime\nExpiry: No expiry" in unquote(lifetime.inline_keyboard[1][1].url)
+    _,new=asyncio.run(mm.renewal_menu(703,tg))
+    assert unquote(new.inline_keyboard[0][0].url)=="https://t.me/ExampleOwner?text=Hi, I want to subscribe.\n\nChannel: Example channel\nPlan: 1 Month\nPrice: ₹199"
+    callback=SimpleNamespace(data="mb:renew",from_user=upd.effective_user,answer=AsyncMock(),edit_message_text=AsyncMock())
+    upd.callback_query=callback
+    asyncio.run(mm.user_callback(upd,ctx))
+    assert callback.edit_message_text.call_args.args[0]=="Choose your renewal plan."
+    callback.data="mb:home"
+    asyncio.run(mm.user_callback(upd,ctx))
+    assert callback.edit_message_text.call_args.args[0]=="Welcome to Winston, Alex.\n\nManage your membership with ease."
     assert mm.preferences(701)==(True,True)
     assert "Activated:" in asyncio.run(mm.own_receipt(tg,701))
     assert "Other person" not in asyncio.run(mm.own_receipt(tg,701))
