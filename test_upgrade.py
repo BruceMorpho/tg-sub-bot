@@ -487,9 +487,9 @@ def test_member_opt_in_is_private_and_independent():
     assert not private(SimpleNamespace(effective_user=SimpleNamespace(id=500),
                     effective_chat=SimpleNamespace(type="group",id=500)))
     mm.register(500)
-    assert mm.preferences(500)==(False,False)
+    assert mm.preferences(500)==(False,True)
     assert mm.set_preference(500,"updates",True)
-    assert mm.preferences(500)==(True,False)
+    assert mm.preferences(500)==(True,True)
     assert mm.set_preference(500,"renewals",True)
     assert mm.preferences(500)==(True,True)
     mm.register(500)
@@ -574,6 +574,7 @@ def test_renewal_once_per_expiry_only_consented_and_contact_button():
         mm.register(uid)
     for uid in (700,701,702,703):
         mm.set_preference(uid,"renewals",True)
+    mm.set_preference(704,"renewals",False)
     with bot.db() as c:
         for uid,expiry in [(700,exp),(701,None),(702,exp+timedelta(days=5)),
                            (703,exp-timedelta(days=5)),(704,exp),(705,exp)]:
@@ -643,3 +644,44 @@ def test_reply_broadcast_entrypoint_and_preservation(monkeypatch):
     with bot.db() as c:
         after=c.execute("SELECT user_id,name,expires_at,plan_label FROM subscriptions ORDER BY user_id").fetchall()
     assert after==before
+
+
+@pytest.mark.usefixtures("clean")
+def test_winston_compact_member_menu_receipts_and_commands(monkeypatch):
+    mm=bot.member_messaging
+    monkeypatch.setattr(bot,"_channel_title",None)
+    bot.apply_plan(701,"Alex","M1",bot.new_action())
+    bot.apply_plan(702,"Other person","L",bot.new_action())
+    msg=SimpleNamespace(reply_text=AsyncMock())
+    tg=SimpleNamespace(username="example_bot",get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),set_my_commands=AsyncMock())
+    upd=SimpleNamespace(effective_user=SimpleNamespace(id=701,first_name="Alex"),effective_chat=SimpleNamespace(id=701,type="private"),message=msg)
+    ctx=SimpleNamespace(args=["member_updates"],bot=tg)
+    asyncio.run(mm.user_start(upd,ctx))
+    assert msg.reply_text.call_args.args[0]=="Welcome to Winston, Alex.\n\nManage your membership with ease."
+    kb=msg.reply_text.call_args.kwargs["reply_markup"].inline_keyboard
+    assert [[b.text for b in r] for r in kb]==[["My Subscription","Expiry Date"],["My Receipt","Renew Plan"]]
+    assert kb[1][1].url=="https://t.me/ExampleOwner?text=I%20want%20to%20renew%20my%20subscription."
+    assert mm.preferences(701)==(True,True)
+    assert "Activated:" in asyncio.run(mm.own_receipt(tg,701))
+    assert "Other person" not in asyncio.run(mm.own_receipt(tg,701))
+    assert "Days remaining:" in mm.expiry_details(701)
+    assert "Lifetime" in mm.expiry_details(702)
+    assert "No active" in mm.expiry_details(703)
+    assert "Original receipt unavailable" in asyncio.run(mm.own_receipt(tg,703))
+    with bot.db() as c:
+        before=c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()
+        c.execute("INSERT INTO tgsub1_private_users(user_id,broadcast_opt_in,renewal_opt_in) VALUES (700,false,false)")
+    asyncio.run(mm.stop(upd,ctx))
+    assert mm.preferences(701)==(False,False)
+    asyncio.run(mm.user_start(upd,ctx))
+    assert mm.preferences(701)==(False,False)
+    mm.register(700,disclosed=True)
+    assert mm.preferences(700)==(False,False)
+    mm.register(704)
+    assert mm.preferences(704)==(False,True)
+    asyncio.run(mm.subscribe(upd,ctx))
+    assert mm.preferences(701)==(True,False)
+    asyncio.run(mm.reminders(upd,ctx))
+    assert mm.preferences(701)==(True,True)
+    with bot.db() as c:
+        assert c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()==before
