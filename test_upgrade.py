@@ -20,6 +20,7 @@ os.environ.update(
     WEBHOOK_SECRET="test-secret",
     CRON_SECRET="test-cron-secret",
     TZ_NAME="Asia/Kolkata",
+    RENEWAL_CONTACT_USERNAME="ExampleOwner",
 )
 from api import _shared as bot  # noqa: E402
 from api import index, webhook, cron  # noqa: E402
@@ -55,7 +56,7 @@ def database(tmp_path_factory):
 def clean(database):
     with bot.db() as conn:
         conn.execute(
-            "TRUNCATE subscriptions,tgsub1_pending_subscriptions,tgsub1_subscription_actions,tgsub1_removal_requests,tgsub1_subscription_backups,tgsub1_recent_expired"
+            "TRUNCATE subscriptions,tgsub1_pending_subscriptions,tgsub1_subscription_actions,tgsub1_removal_requests,tgsub1_subscription_backups,tgsub1_recent_expired,tgsub1_private_users,tgsub1_broadcast_deliveries,tgsub1_broadcast_jobs,tgsub1_renewal_notices,tgsub1_member_settings"
         )
 
 
@@ -321,12 +322,14 @@ def test_receipt_prepares_dates_never_dms_subscriber(monkeypatch):
     monkeypatch.setattr(bot,"_channel_title",None)
     action=bot.new_action()
     bot.apply_plan(301,"Member","M1",action)
-    tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
+    tg=SimpleNamespace(username="example_bot",get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
     outcome,text,name=asyncio.run(bot.prepare_receipt(tg,301,action))
     assert outcome=="ready"
     assert "Example channel" in text and "Activated:" in text and "Start:" in text and "Expiry:" in text
     tg.send_message.assert_not_awaited()
-    assert any("copy_text" in x.to_dict() for row in bot.receipt_buttons(301,name,text).inline_keyboard for x in row)
+    assert "https://t.me/example_bot" in text and "Thank you for subscribing!" in text
+    assert any(x.url == "tg://user?id=301" for row in bot.receipt_buttons(301,name,text).inline_keyboard for x in row)
+    assert not any("copy_text" in x.to_dict() for row in bot.receipt_buttons(301,name,text).inline_keyboard for x in row)
     bot.apply_plan(301,"Member","M1",bot.new_action())
     assert asyncio.run(bot.prepare_receipt(tg,301,action))[0]=="changed"
     tg.send_message.assert_not_awaited()
@@ -389,7 +392,7 @@ def test_admin_commands_are_scoped_not_public(monkeypatch):
     admin=next(c for c in calls if getattr(c.kwargs["scope"],"chat_id",None)==42)
     public=next(c for c in calls if c.kwargs["scope"].type=="default")
     assert "revoke" in [x.command for x in admin.args[0]]
-    assert [x.command for x in public.args[0]]==["start"]
+    assert [x.command for x in public.args[0]]==["start","mysubscription"]
 
 
 def test_expiring_review_prepares_reminder_not_plan_actions(monkeypatch):
@@ -472,3 +475,171 @@ def test_recent_expired_admin_list_read_only(clean):
     asyncio.run(bot.on_button(update,SimpleNamespace(bot=tg)))
     msg.edit_text.assert_not_called()
     tg.send_message.assert_not_called()
+
+
+@pytest.mark.usefixtures("clean")
+def test_member_opt_in_is_private_and_independent():
+    from api._member_messaging import private
+    mm=bot.member_messaging
+    bot.apply_plan(500,"Old member","M1",bot.new_action())
+    assert mm.preferences(500) is None
+    assert not mm.set_preference(500,"updates",True)
+    assert not private(SimpleNamespace(effective_user=SimpleNamespace(id=500),
+                    effective_chat=SimpleNamespace(type="group",id=500)))
+    mm.register(500)
+    assert mm.preferences(500)==(False,False)
+    assert mm.set_preference(500,"updates",True)
+    assert mm.preferences(500)==(True,False)
+    assert mm.set_preference(500,"renewals",True)
+    assert mm.preferences(500)==(True,True)
+    mm.register(500)
+    assert mm.preferences(500)==(True,True)
+    assert "Plan: 1 month" in mm.details(500) and "Status: Active" in mm.details(500)
+    assert "No active subscription" in mm.details(501)
+    bot.apply_plan(501,"Lifetime","L",bot.new_action())
+    assert "Lifetime" in mm.details(501) and "Never" in mm.details(501)
+    assert mm.set_preference(500,"updates",False)
+    assert mm.preferences(500)==(False,True)
+
+
+@pytest.mark.usefixtures("clean")
+def test_broadcast_no_delivery_before_confirmation_and_retry_no_duplicates():
+    from telegram.error import Forbidden, BadRequest, TimedOut
+    mm=bot.member_messaging
+    for uid in (100,101,102,103,104,42,999):
+        mm.register(uid)
+    for uid in (100,101,102,103,104,42):
+        mm.set_preference(uid,"updates",True)
+    # Active subscription and join records alone never enter the audience.
+    bot.apply_plan(888,"Old member","M1",bot.new_action())
+    bot.record_pending(887,"Join only")
+    jid=mm.create_job(42,42,700)
+    assert mm.create_job(42,42,700)==jid
+    assert mm.counts(jid)=={"pending":5}
+    assert mm.get_job(jid,43) is None
+    assert not mm.lease(jid,42,"continue")
+    assert not mm.lease(jid,43,"send")
+    assert mm.lease(jid,42,"send")
+    assert not mm.lease(jid,42,"send")
+    mm.set_preference(104,"updates",False)
+    async def copy_message(chat_id,**kw):
+        if chat_id==101: raise Forbidden("Forbidden: bot was blocked by the user")
+        if chat_id==102: raise BadRequest("Bad Request: chat not found")
+        if chat_id==103: raise TimedOut("Timeout")
+    tg=SimpleNamespace(copy_message=AsyncMock(side_effect=copy_message))
+    asyncio.run(mm.run_batch(tg,jid,42,700,budget=8))
+    assert mm.counts(jid)=={"sent":1,"blocked":1,"failed":1,"unknown":1,"skipped":1}
+    assert mm.preferences(101)==(False,False)
+    assert "Successful: 1" in mm.report(jid,42)[0]
+    assert "Unconfirmed: 1" in mm.report(jid,42)[0]
+    assert mm.lease(jid,42,"retry")
+    tg.copy_message=AsyncMock()
+    asyncio.run(mm.run_batch(tg,jid,42,700,budget=8))
+    tg.copy_message.assert_awaited_once()
+    assert tg.copy_message.call_args.kwargs["chat_id"]==102
+    assert mm.counts(jid)=={"sent":2,"blocked":1,"unknown":1,"skipped":1}
+    assert not mm.lease(jid,42,"continue")
+
+
+@pytest.mark.usefixtures("clean")
+def test_broadcast_abandoned_claim_is_never_retried_and_rate_limit_is_pending():
+    from telegram.error import RetryAfter
+    mm=bot.member_messaging
+    for uid in (100,101):
+        mm.register(uid); mm.set_preference(uid,"updates",True)
+    jid=mm.create_job(42,42,800)
+    assert mm.cancel(jid,42)
+    assert not mm.lease(jid,42,"send")
+    jid=mm.create_job(42,42,801)
+    assert mm.lease(jid,42,"send")
+    assert set(mm.claim_batch(jid))=={100,101}
+    with bot.db() as c:
+        c.execute("UPDATE tgsub1_broadcast_jobs SET lease_until=now()-interval '1 second' WHERE job_id=%s",(jid,))
+    assert mm.lease(jid,42,"continue")
+    assert mm.counts(jid)=={"unknown":2}
+    mm.release(jid,0)
+    jid=mm.create_job(42,42,802)
+    assert mm.lease(jid,42,"send")
+    tg=SimpleNamespace(copy_message=AsyncMock(side_effect=RetryAfter(15)))
+    assert asyncio.run(mm.run_batch(tg,jid,42,802,budget=8))==15
+    assert mm.counts(jid)=={"pending":2}
+    assert not mm.lease(jid,42,"continue")
+
+
+@pytest.mark.usefixtures("clean")
+def test_renewal_once_per_expiry_only_consented_and_contact_button():
+    mm=bot.member_messaging
+    exp=datetime.now(timezone.utc)+timedelta(days=2)
+    for uid in (700,701,702,703,704):
+        mm.register(uid)
+    for uid in (700,701,702,703):
+        mm.set_preference(uid,"renewals",True)
+    with bot.db() as c:
+        for uid,expiry in [(700,exp),(701,None),(702,exp+timedelta(days=5)),
+                           (703,exp-timedelta(days=5)),(704,exp),(705,exp)]:
+            c.execute("INSERT INTO subscriptions(user_id,name,expires_at,plan_label) VALUES (%s,'Example member',%s,'1 month')",(uid,expiry))
+    assert mm.renewal_candidates()==[(700,exp)]
+    tg=SimpleNamespace(send_message=AsyncMock())
+    asyncio.run(mm.send_renewal_notices(tg,"Example Channel",budget=8))
+    tg.send_message.assert_awaited_once()
+    args=tg.send_message.call_args
+    assert args.args[0]==700
+    assert "Example member" in args.args[1] and "Example Channel" in args.args[1]
+    assert "Plan: 1 month" in args.args[1] and "Expiry:" in args.args[1]
+    btn=args.kwargs["reply_markup"].inline_keyboard[0][0]
+    assert btn.text=="Contact Admin"
+    assert btn.url=="https://t.me/ExampleOwner?text=I%20want%20to%20renew%20my%20subscription."
+    asyncio.run(mm.send_renewal_notices(tg,"Example Channel",budget=8))
+    tg.send_message.assert_awaited_once()
+    with bot.db() as c:
+        c.execute("UPDATE subscriptions SET expires_at=%s WHERE user_id=700",(exp+timedelta(hours=1),))
+    asyncio.run(mm.send_renewal_notices(tg,"Example Channel",budget=8))
+    assert tg.send_message.await_count==2
+
+
+@pytest.mark.usefixtures("clean")
+def test_no_private_subscription_leak_and_admin_only_broadcast():
+    mm=bot.member_messaging
+    msg=SimpleNamespace(reply_text=AsyncMock())
+    update=SimpleNamespace(effective_user=SimpleNamespace(id=123),effective_chat=SimpleNamespace(id=123,type="private"),message=msg)
+    ctx=SimpleNamespace(args=["@OtherPerson"])
+    asyncio.run(mm.broadcast(update,ctx))
+    asyncio.run(mm.set_contact(update,ctx))
+    msg.reply_text.assert_not_awaited()
+    assert mm.contact()=="ExampleOwner"
+    assert mm.preferences(123) is None
+
+
+
+@pytest.mark.usefixtures("clean")
+def test_reply_broadcast_entrypoint_and_preservation(monkeypatch):
+    mm=bot.member_messaging
+    before=[(901,"Old member",None,"Lifetime"),(902,"Timed member",datetime.now(timezone.utc)+timedelta(days=30),"1 month")]
+    with bot.db() as c:
+        for r in before:
+            c.execute("INSERT INTO subscriptions(user_id,name,expires_at,plan_label) VALUES (%s,%s,%s,%s)",r)
+    mm.register(901); mm.set_preference(901,"updates",True)
+    src=SimpleNamespace(text="Example broadcast",photo=None,video=None,document=None,
+          audio=None,animation=None,voice=None,video_note=None,sticker=None,
+          has_protected_content=False,message_id=123)
+    msg=SimpleNamespace(reply_to_message=src,reply_text=AsyncMock())
+    update=SimpleNamespace(effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(id=42,type="private"),message=msg)
+    tg=SimpleNamespace(copy_message=AsyncMock())
+    ctx=SimpleNamespace(bot=tg)
+    asyncio.run(mm.broadcast(update,ctx))
+    tg.copy_message.assert_not_awaited()
+    preview=msg.reply_text.call_args
+    assert preview.kwargs["reply_to_message_id"]==123
+    assert "Recipients: 1" in preview.args[0]
+    btn=preview.kwargs["reply_markup"].inline_keyboard[0][0]
+    cb=SimpleNamespace(data=btn.callback_data,from_user=SimpleNamespace(id=42),answer=AsyncMock(),
+                edit_message_text=AsyncMock(),message=msg)
+    update.callback_query=cb
+    asyncio.run(mm.broadcast_callback(update,ctx))
+    assert tg.copy_message.await_count==1
+    assert tg.copy_message.call_args.kwargs==dict(chat_id=901,from_chat_id=42,message_id=123)
+    asyncio.run(mm.broadcast_callback(update,ctx))
+    assert tg.copy_message.await_count==1
+    with bot.db() as c:
+        after=c.execute("SELECT user_id,name,expires_at,plan_label FROM subscriptions ORDER BY user_id").fetchall()
+    assert after==before
