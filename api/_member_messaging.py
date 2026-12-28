@@ -436,13 +436,14 @@ class MemberMessaging:
                    ORDER BY s.expires_at,s.user_id""").fetchall()
 
     async def notice_one(self,bot,uid,expiry,channel,contact):
-        # Use the same per-user advisory lock as membership writes. Claim
-        # separately (autocommit) BEFORE sending: an unexpected termination
-        # cannot cause a duplicate reminder for this expiry.
-        with self.db() as c:
-            c.execute("SELECT pg_advisory_lock(%s)",(uid,))
-            try:
-                claimed=c.execute("""INSERT INTO tgsub1_renewal_notices(user_id,expires_at,status)
+        # Transaction-level lock is compatible with Neon transaction pooling.
+        # Keep it until the send finishes so an opt-out/renewal cannot race.
+        # Separately commit a durable claim before any send; a timeout or
+        # transaction rollback cannot cause a duplicate reminder.
+        with self.db() as c,c.transaction():
+            c.execute("SELECT pg_advisory_xact_lock(%s)",(uid,))
+            with self.db() as claim_conn:
+                claimed=claim_conn.execute("""INSERT INTO tgsub1_renewal_notices(user_id,expires_at,status)
                     SELECT s.user_id,s.expires_at,'claimed' FROM subscriptions s
                     JOIN tgsub1_private_users p ON p.user_id=s.user_id
                     WHERE s.user_id=%s AND s.expires_at=%s AND s.expires_at>now()
@@ -451,32 +452,30 @@ class MemberMessaging:
                     ON CONFLICT(user_id,expires_at) DO UPDATE SET status='claimed'
                     WHERE tgsub1_renewal_notices.status='retry' RETURNING user_id""",
                     (uid,expiry)).fetchone()
-                if not claimed:
-                    return False,0
-                name,plan=c.execute("""SELECT name,plan_label FROM subscriptions WHERE user_id=%s""",(uid,)).fetchone()
-                msg=self.renewal_text(name,expiry,channel)
-                if plan:
-                    msg=msg.replace("Expiry:",f"Plan: {plan}\nExpiry:",1)
-                markup=(keyboard([[InlineKeyboardButton("Contact Admin",
-                       url=f"https://t.me/{contact}?text="+quote("I want to renew my subscription.",safe=""))]])
-                       if contact else None)
-                delay=0
-                try:
-                    await asyncio.wait_for(bot.send_message(uid,msg,reply_markup=markup),timeout=6)
-                    st="sent"
-                except Exception as e:
-                    st=classify_error(e)
-                    if st=="pending":
-                        st="retry"
-                        delay=float(e.retry_after.total_seconds() if hasattr(e.retry_after,"total_seconds")
-                                    else e.retry_after)
-                    if st=="blocked":
-                        self.mark_blocked(c,uid)
-                c.execute("""UPDATE tgsub1_renewal_notices SET status=%s
-                  WHERE user_id=%s AND expires_at=%s""",(st,uid,expiry))
-                return st=="sent",delay
-            finally:
-                c.execute("SELECT pg_advisory_unlock(%s)",(uid,))
+            if not claimed:
+                return False,0
+            name,plan=c.execute("""SELECT name,plan_label FROM subscriptions WHERE user_id=%s""",(uid,)).fetchone()
+            msg=self.renewal_text(name,expiry,channel)
+            if plan:
+                msg=msg.replace("Expiry:",f"Plan: {plan}\nExpiry:",1)
+            markup=(keyboard([[InlineKeyboardButton("Contact Admin",
+                   url=f"https://t.me/{contact}?text="+quote("I want to renew my subscription.",safe=""))]])
+                   if contact else None)
+            delay=0
+            try:
+                await asyncio.wait_for(bot.send_message(uid,msg,reply_markup=markup),timeout=6)
+                st="sent"
+            except Exception as e:
+                st=classify_error(e)
+                if st=="pending":
+                    st="retry"
+                    delay=float(e.retry_after.total_seconds() if hasattr(e.retry_after,"total_seconds")
+                                else e.retry_after)
+                if st=="blocked":
+                    self.mark_blocked(c,uid)
+            c.execute("""UPDATE tgsub1_renewal_notices SET status=%s
+              WHERE user_id=%s AND expires_at=%s""",(st,uid,expiry))
+            return st=="sent",delay
 
     async def send_renewal_notices(self,bot,channel,budget=24):
         contact=self.contact()
