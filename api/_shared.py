@@ -589,12 +589,53 @@ async def channel_title(bot):
     return chat.title
 
 
-def receipt_buttons(uid, name, text, copy_label="Copy receipt"):
+def compact_receipt(text):
+    """Compact only our own known receipt format; never truncate essential data."""
+    lines=text.splitlines()
+    fields={}
+    for key in ("Channel","Name","Plan","Activated","Start","Expiry"):
+        matches=[line[len(key)+2:] for line in lines if line.startswith(key+": ")]
+        if len(matches)!=1:
+            return None
+        fields[key]=matches[0]
+    link=[line.removeprefix("👉 ") for line in lines
+          if re.fullmatch(r"👉 https://t\.me/[A-Za-z][A-Za-z0-9_]{4,31}\?start=member_updates",line)]
+    if not text.startswith("Subscription Receipt🧾") or len(link)!=1 or len(lines)!=13:
+        return None
+    tz=fields["Activated"].rpartition(" (")[2].removesuffix(")")
+    if not tz or tz!=TZ.key:
+        return None
+    fields["Activated"]=fields["Activated"].rpartition(" (")[0]
+    for key in ("Activated","Start","Expiry"):
+        if fields[key]=="Lifetime":
+            continue
+        try:
+            fields[key]=datetime.strptime(fields[key],"%d %b %Y, %I:%M %p").strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            return None
+    # Dates use the original local timezone; all six fields and opt-in link stay intact.
+    for separator,title,instruction in (
+        (": ","Receipt🧾","Start bot for renewals & updates; /stop:"),
+        (":","Receipt","Start bot: renewals/updates; /stop:")
+    ):
+        value="\n".join([title]+[f"{k}{separator}{v}" for k,v in fields.items()]
+                          +[f"TZ{separator}{tz}",instruction,link[0]])
+        if 1<=len(value)<=256:
+            return value
+    return None
+
+
+def receipt_buttons(uid, name, text, copy_label="Copy Receipt", include_chat=True):
     rows = []
-    if len(text) <= 256:
+    if 1 <= len(text) <= 256:
         rows.append([InlineKeyboardButton(copy_label, api_kwargs={"copy_text":{"text":text}})])
-    rows.append([chat_button("Open user chat", uid, name, text)])
-    return InlineKeyboardMarkup(rows)
+    elif copy_label == "Copy Receipt":
+        compact=compact_receipt(text)
+        if compact:
+            rows.append([InlineKeyboardButton("Copy Compact Receipt",api_kwargs={"copy_text":{"text":compact}})])
+    if include_chat:
+        rows.append([chat_button("Open user chat", uid, name, text)])
+    return InlineKeyboardMarkup(rows) if rows else None
 
 
 async def prepare_receipt(bot, uid, token):
@@ -711,7 +752,8 @@ def menu():
                 InlineKeyboardButton("⏳ Expiring soon", callback_data="d:expiring"),
             ],
             [InlineKeyboardButton("🕘 Recently expired (7 days)", callback_data="d:recent_expired:0")],
-            [InlineKeyboardButton("📢 Broadcast", callback_data="d:broadcast")],
+            [InlineKeyboardButton("📢 Broadcast", callback_data="d:broadcast"),
+             InlineKeyboardButton("Bot Users", callback_data="d:bot_users:0")],
             [
                 InlineKeyboardButton("➕ Add / renew", callback_data="d:add"),
                 InlineKeyboardButton("🔎 Find", callback_data="d:find"),
@@ -949,6 +991,55 @@ async def answer_callback(q, *args, **kwargs):
         raise
 
 
+def bot_users_page(page):
+    """Only private started-user registry rows are eligible, never join-only records."""
+    with db() as c:
+        total,blocked,updates,reminders=c.execute("""SELECT count(*),
+            count(*) FILTER (WHERE blocked_at IS NOT NULL),
+            count(*) FILTER (WHERE broadcast_opt_in AND blocked_at IS NULL),
+            count(*) FILTER (WHERE renewal_opt_in AND blocked_at IS NULL)
+            FROM tgsub1_private_users WHERE user_id != ALL(%s::bigint[])""",(list(ADMIN_IDS),)).fetchone()
+        pages=max(1,-(-total//PAGE_SIZE))
+        page=min(max(0,page),pages-1)
+        rows=c.execute("""SELECT p.user_id,COALESCE(s.name,j.name),
+            CASE WHEN s.user_id IS NOT NULL AND s.expires_at IS NULL THEN 'Lifetime'
+                 WHEN s.expires_at>now() THEN 'Active'
+                 WHEN s.user_id IS NOT NULL THEN 'Expired'
+                 WHEN j.user_id IS NOT NULL THEN 'Pending'
+                 ELSE 'No current subscription' END,
+            p.blocked_at IS NOT NULL,p.broadcast_opt_in,p.renewal_opt_in
+            FROM tgsub1_private_users p
+            LEFT JOIN subscriptions s ON s.user_id=p.user_id
+            LEFT JOIN tgsub1_pending_subscriptions j ON j.user_id=p.user_id
+            WHERE p.user_id != ALL(%s::bigint[])
+            ORDER BY p.started_at DESC,p.user_id LIMIT %s OFFSET %s""",
+            (list(ADMIN_IDS),PAGE_SIZE,page*PAGE_SIZE)).fetchall()
+    return rows,total,blocked,updates,reminders,page,pages
+
+
+async def show_bot_users(message,page,edit=False):
+    rows,total,blocked,updates,reminders,page,pages=bot_users_page(page)
+    text=(f"Bot Users ({total})\nPage {page+1}/{pages}\n"
+          f"Blocked (known): {blocked} | Updates: {updates} | Reminders: {reminders}\n\n")
+    for uid,name,status,is_blocked,updates_on,reminders_on in rows:
+        display=" ".join(str(name or "Name not recorded").split())[:100]
+        text+=f"{display} · {status}\nID: {uid} | {'Blocked' if is_blocked else 'Started'}\n\n"
+    if not rows:
+        text+="No private bot starts recorded yet."
+    nav=[]
+    if page:
+        nav.append(InlineKeyboardButton("◀ Previous",callback_data=f"d:bot_users:{page-1}"))
+    if page+1<pages:
+        nav.append(InlineKeyboardButton("Next ▶",callback_data=f"d:bot_users:{page+1}"))
+    buttons=([nav] if nav else [])+[[back()]]
+    await render(message,text,InlineKeyboardMarkup(buttons),edit)
+
+
+async def bot_users_cmd(update,ctx):
+    if is_admin(update):
+        await show_bot_users(update.message,0)
+
+
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(update):
@@ -998,6 +1089,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 buttons.append(nav)
             buttons.append([back()])
             await render(q.message,text,InlineKeyboardMarkup(buttons),True)
+        elif view=="bot_users":
+            await show_bot_users(q.message,int(parts[2]) if len(parts)>2 and parts[2].isdigit() else 0,True)
         elif view == "broadcast":
             await render(q.message,"📢 Broadcast\n\nSend text, photo, video or a file. Reply to it with /broadcast.",InlineKeyboardMarkup([[back()]]),True)
         elif view == "add":
@@ -1081,7 +1174,11 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             try:
                 await q.message.reply_text(text,reply_markup=receipt_buttons(uid,name,receipt))
             except BadRequest:
-                await q.message.reply_text(text)
+                # Privacy-dependent profile URLs may be rejected; preserve clipboard.
+                try:
+                    await q.message.reply_text(text,reply_markup=receipt_buttons(uid,name,receipt,include_chat=False))
+                except BadRequest:
+                    await q.message.reply_text(text)
         else:
             await q.message.reply_text("This receipt is no longer available. Open the current subscription first.")
         return
@@ -1171,6 +1268,7 @@ ADMIN_COMMANDS = [
     BotCommand("revoke","Remove a subscriber now"),
     BotCommand("export","Export subscriber records"),
     BotCommand("broadcast","Reply to a message to broadcast"),
+    BotCommand("botusers","List private bot users"),
     BotCommand("renewalcontact","Set personal renewal contact"),
 ]
 _command_menu_cache = {}
@@ -1395,6 +1493,7 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("stop",member_messaging.stop))
     app.add_handler(CommandHandler("help",member_messaging.help))
     app.add_handler(CommandHandler("broadcast",member_messaging.broadcast))
+    app.add_handler(CommandHandler("botusers",bot_users_cmd))
     app.add_handler(CommandHandler("renewalcontact",member_messaging.set_contact))
     app.add_error_handler(capture_processing_error)
     return app
