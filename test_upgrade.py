@@ -771,3 +771,79 @@ def test_bot_users_menu_entrypoint_only_started_and_admin_guard():
     with bot.db() as c:
         assert c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()==before
         assert c.execute("SELECT * FROM tgsub1_private_users ORDER BY user_id").fetchall()==prefs
+
+@pytest.mark.parametrize("message", [
+    "Forbidden: bot was blocked by the user",
+    "User is deactivated",
+    "Forbidden: bot can't initiate conversation with a user",
+])
+def test_webhook_refused_own_private_response_acks_preserves_subscription(clean, monkeypatch, message, capsys):
+    from telegram.error import Forbidden
+    uid=34567
+    bot.apply_plan(uid,"Member","M3","prior")
+    bot.member_messaging.register(uid,disclosed=True)
+    with bot.db() as c:
+        prior=c.execute("SELECT * FROM subscriptions WHERE user_id=%s",(uid,)).fetchone()
+        prefs=c.execute("SELECT broadcast_opt_in,renewal_opt_in,broadcast_declined,renewal_declined FROM tgsub1_private_users WHERE user_id=%s",(uid,)).fetchone()
+    exc=Forbidden(message)
+    exc._winston_outbound=("sendMessage",uid)
+    update=SimpleNamespace(effective_chat=SimpleNamespace(type="private",id=uid),
+        effective_user=SimpleNamespace(id=uid), message=object())
+    ctx=SimpleNamespace(error=exc,application=SimpleNamespace(bot_data={}))
+    asyncio.run(bot.capture_processing_error(update,ctx))
+    assert not ctx.application.bot_data.get("processing_errors")
+    with bot.db() as c:
+        assert c.execute("SELECT * FROM subscriptions WHERE user_id=%s",(uid,)).fetchone()==prior
+        assert c.execute("SELECT broadcast_opt_in,renewal_opt_in,broadcast_declined,renewal_declined FROM tgsub1_private_users WHERE user_id=%s",(uid,)).fetchone()==prefs
+        blocked=c.execute("SELECT blocked_at FROM tgsub1_private_users WHERE user_id=%s",(uid,)).fetchone()[0]
+    assert bool(blocked)==("can't initiate" not in message)
+    logs=capsys.readouterr().out
+    assert "delivery=refused" in logs and str(uid) not in logs and "Member" not in logs
+
+
+@pytest.mark.parametrize("message,method,target,chat_type", [
+    ("Forbidden: bot was blocked by the user","sendMessage",8888,"private"),
+    ("Forbidden: bot was blocked by the user","sendMessage",34567,"channel"),
+    ("Forbidden: bot is not a member of the channel","getChat",-1001234567890,"private"),
+    ("Forbidden: unknown reason","sendMessage",34567,"private"),
+    ("Forbidden: bot was blocked by the user","answerCallbackQuery",None,"private"),
+])
+def test_webhook_unknown_or_channel_forbidden_still_retries(message,method,target,chat_type,monkeypatch):
+    from telegram.error import Forbidden
+    exc=Forbidden(message)
+    exc._winston_outbound=(method,target)
+    update=SimpleNamespace(effective_chat=SimpleNamespace(type=chat_type,id=34567),
+        effective_user=SimpleNamespace(id=34567),message=object())
+    ctx=SimpleNamespace(error=exc,application=SimpleNamespace(bot_data={}))
+    mark=Mock()
+    monkeypatch.setattr(bot,"record_private_unreachable",mark)
+    asyncio.run(bot.capture_processing_error(update,ctx))
+    assert ctx.application.bot_data["processing_errors"]==[exc]
+    mark.assert_not_called()
+
+
+def test_terminal_registry_failure_retains_webhook_retry(monkeypatch):
+    from telegram.error import Forbidden
+    exc=Forbidden("bot was blocked by the user")
+    exc._winston_outbound=("editMessageText",34567)
+    update=SimpleNamespace(effective_chat=SimpleNamespace(type="private",id=34567),
+        effective_user=SimpleNamespace(id=34567),callback_query=object())
+    ctx=SimpleNamespace(error=exc,application=SimpleNamespace(bot_data={}))
+    db_error=RuntimeError("database unavailable")
+    monkeypatch.setattr(bot,"record_private_unreachable",Mock(side_effect=db_error))
+    asyncio.run(bot.capture_processing_error(update,ctx))
+    assert ctx.application.bot_data["processing_errors"]==[db_error]
+
+
+def test_outbound_context_logs_only_allowlisted_fields(monkeypatch,capsys):
+    from telegram.error import TimedOut
+    from telegram.ext import ExtBot
+    failure=TimedOut("secret test text and token")
+    monkeypatch.setattr(ExtBot,"_do_post",AsyncMock(side_effect=failure))
+    api=bot.CachedIdentityBot("12345:TEST_TOKEN_ONLY")
+    with pytest.raises(TimedOut) as caught:
+        asyncio.run(api._do_post("sendMessage",{"chat_id":34567,"text":"secret content"}))
+    assert caught.value._winston_outbound==("sendMessage",34567)
+    log=capsys.readouterr().out
+    assert "method=sendMessage scope=private error=TimedOut" in log
+    assert all(x not in log for x in ("34567","secret","TEST_TOKEN_ONLY"))
