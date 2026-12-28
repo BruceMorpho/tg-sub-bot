@@ -570,8 +570,8 @@ def detailed_receipt(channel, plan, assigned, start, expiry, name, bot_username)
     return (f"Subscription Receipt🧾\n\nChannel: {channel}\nName: {display_name}\nPlan: {plan}\n"
             f"Activated: {fmt(assigned)} ({TZ.key})\nStart: {fmt(start)}\n"
             f"Expiry: {fmt(expiry)}\n\n"
-            "Please start our official bot to stay updated about your membership and renewals.\n"
-            f"👉 https://t.me/{bot_username}\n\nThank you for subscribing!")
+            "Please start our official bot for renewal reminders and occasional channel announcements. /stop anytime.\n"
+            f"👉 https://t.me/{bot_username}?start=member_updates\n\nThank you for subscribing!")
 
 
 _channel_title = None
@@ -692,7 +692,7 @@ def is_admin(update: Update) -> bool:
 # ------------------------------------------------- dashboard & member administration
 
 
-member_messaging = MemberMessaging(db, ADMIN_IDS, TZ.key, fmt, CHANNEL_ID, renewal_text)
+member_messaging = MemberMessaging(db, ADMIN_IDS, TZ.key, fmt, CHANNEL_ID, renewal_text, prepare_receipt)
 
 
 async def send_member_renewal_notices(bot):
@@ -1377,7 +1377,7 @@ class CachedIdentityBot(ExtBot):
 def build_app() -> Application:
     app = Application.builder().bot(CachedIdentityBot(BOT_TOKEN)).updater(None).build()
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(CallbackQueryHandler(member_messaging.user_callback, pattern=r"^mb:(?:details|(?:updates|renewals):[01])$"))
+    app.add_handler(CallbackQueryHandler(member_messaging.user_callback, pattern=r"^mb:(?:details|expiry|receipt|renew|(?:updates|renewals):[01])$"))
     app.add_handler(CallbackQueryHandler(member_messaging.broadcast_callback,pattern=r"^bc:(?:send|continue|retry|cancel):[a-f0-9]{16}$"))
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunxtw]:"))
     app.add_handler(CommandHandler("start", start))
@@ -1390,6 +1390,10 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("revoke", revoke_cmd))
     app.add_handler(CommandHandler("pending", pending_cmd))
     app.add_handler(CommandHandler("mysubscription",member_messaging.mysubscription))
+    app.add_handler(CommandHandler("subscribe",member_messaging.subscribe))
+    app.add_handler(CommandHandler("reminders",member_messaging.reminders))
+    app.add_handler(CommandHandler("stop",member_messaging.stop))
+    app.add_handler(CommandHandler("help",member_messaging.help))
     app.add_handler(CommandHandler("broadcast",member_messaging.broadcast))
     app.add_handler(CommandHandler("renewalcontact",member_messaging.set_contact))
     app.add_error_handler(capture_processing_error)

@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, BotCommandScopeChat
 from telegram.error import BadRequest, Forbidden, RetryAfter, NetworkError
 
 
@@ -23,6 +23,8 @@ def initialize(c):
       broadcast_opt_in BOOLEAN NOT NULL DEFAULT false,
       renewal_opt_in BOOLEAN NOT NULL DEFAULT false,
       blocked_at TIMESTAMPTZ)""")
+    c.execute("ALTER TABLE tgsub1_private_users ADD COLUMN IF NOT EXISTS broadcast_declined BOOLEAN NOT NULL DEFAULT false")
+    c.execute("ALTER TABLE tgsub1_private_users ADD COLUMN IF NOT EXISTS renewal_declined BOOLEAN NOT NULL DEFAULT false")
     c.execute("""CREATE TABLE IF NOT EXISTS tgsub1_broadcast_jobs (
       job_id TEXT PRIMARY KEY, owner_id BIGINT NOT NULL, source_chat BIGINT NOT NULL,
       source_message BIGINT NOT NULL, status TEXT NOT NULL DEFAULT 'preview',
@@ -73,18 +75,22 @@ def classify_error(e):
 
 
 class MemberMessaging:
-    def __init__(self, db, admin_ids, timezone_label, fmt, channel_id, renewal_text):
+    def __init__(self, db, admin_ids, timezone_label, fmt, channel_id, renewal_text, receipt_reader=None):
         self.db = db
         self.admin_ids = admin_ids
         self.timezone_label = timezone_label
         self.fmt = fmt
         self.channel_id = channel_id
         self.renewal_text = renewal_text
+        self.receipt_reader = receipt_reader
 
-    def register(self, uid):
-        with self.db() as c:
-            c.execute("""INSERT INTO tgsub1_private_users(user_id) VALUES (%s)
-                         ON CONFLICT(user_id) DO UPDATE SET blocked_at=NULL""", (uid,))
+    def register(self, uid, disclosed=False):
+        # Existing preferences are preserved, including all legacy false values.
+        with self.db() as c,c.transaction():
+            c.execute("SELECT pg_advisory_xact_lock(%s)",(uid,))
+            c.execute("""INSERT INTO tgsub1_private_users(user_id,broadcast_opt_in,renewal_opt_in)
+                         VALUES (%s,%s,true)
+                         ON CONFLICT(user_id) DO UPDATE SET blocked_at=NULL""",(uid,disclosed))
 
     def preferences(self, uid):
         with self.db() as c:
@@ -92,22 +98,69 @@ class MemberMessaging:
                                 FROM tgsub1_private_users WHERE user_id=%s""", (uid,)).fetchone()
 
     def set_preference(self, uid, key, value):
-        column = {"updates":"broadcast_opt_in", "renewals":"renewal_opt_in"}[key]
-        with self.db() as c:
-            # Serialize with renewal claims / preference changes for this member.
-            with c.transaction():
-                c.execute("SELECT pg_advisory_xact_lock(%s)", (uid,))
-                return bool(c.execute(f"""UPDATE tgsub1_private_users SET {column}=%s
+        column,declined = {"updates":("broadcast_opt_in","broadcast_declined"), "renewals":("renewal_opt_in","renewal_declined")}[key]
+        with self.db() as c,c.transaction():
+            c.execute("SELECT pg_advisory_xact_lock(%s)", (uid,))
+            return bool(c.execute(f"""UPDATE tgsub1_private_users SET {column}=%s,{declined}=%s
                        WHERE user_id=%s AND blocked_at IS NULL RETURNING user_id""",
-                    (value, uid)).fetchone())
+                    (value,not value,uid)).fetchone())
+
+    def contact_url(self):
+        contact=self.contact()
+        return f"https://t.me/{contact}?text="+quote("I want to renew my subscription.",safe="") if contact else None
 
     def user_menu(self, uid):
-        prefs = self.preferences(uid) or (False,False)
-        return keyboard([[button("📋 My Subscription", "mb:details")],
-             [button("📢 Updates: " + ("ON" if prefs[0] else "OFF"),
-                     "mb:updates:" + ("0" if prefs[0] else "1"))],
-             [button("🔔 Renewal reminders: " + ("ON" if prefs[1] else "OFF"),
-                     "mb:renewals:" + ("0" if prefs[1] else "1"))]])
+        url=self.contact_url()
+        renew=InlineKeyboardButton("Renew Plan",url=url) if url else button("Renew Plan","mb:renew")
+        return keyboard([[button("My Subscription", "mb:details"),button("Expiry Date","mb:expiry")],
+                         [button("My Receipt","mb:receipt"),renew]])
+
+    def expiry_details(self,uid):
+        with self.db() as c:
+            row=c.execute("SELECT expires_at FROM subscriptions WHERE user_id=%s",(uid,)).fetchone()
+        if not row:
+            return "Expiry Date\n\nNo active subscription found."
+        if row[0] is None:
+            return "Expiry Date\n\nLifetime subscription. Never expires."
+        remaining=max(0,math.ceil((row[0]-datetime.now(timezone.utc)).total_seconds()/86400))
+        return f"Expiry Date\n\nExpiry: {self.fmt(row[0])} ({self.timezone_label})\nDays remaining: {remaining}"
+
+    async def own_receipt(self,bot,uid):
+        with self.db() as c:
+            row=c.execute("""SELECT a.action_id FROM tgsub1_subscription_actions a JOIN subscriptions s USING(user_id)
+                WHERE a.user_id=%s AND a.receipt_plan IS NOT NULL AND a.receipt_start IS NOT NULL
+                AND a.receipt_expiry IS NOT DISTINCT FROM s.expires_at
+                ORDER BY a.created_at DESC LIMIT 1""",(uid,)).fetchone()
+        if row and self.receipt_reader:
+            status,text,_=await self.receipt_reader(bot,uid,row[0])
+            if status=="ready": return text
+        return self.details(uid)+"\n\nOriginal receipt unavailable."
+
+    async def help(self, update, ctx):
+        if private(update):
+            await update.message.reply_text("Membership reminders arrive 3 days before expiry. /subscribe opts in to occasional channel announcements. /stop stops both notices and announcements. /reminders re-enables renewal reminders only. Your membership is unchanged.")
+
+    async def subscribe(self,update,ctx):
+        if private(update):
+            uid=update.effective_user.id
+            if self.set_preference(uid,"updates",True):
+                await update.message.reply_text("Channel announcements enabled. /stop to unsubscribe.")
+            else: await update.message.reply_text("Please /start first.")
+
+    async def reminders(self,update,ctx):
+        if private(update):
+            if self.set_preference(update.effective_user.id,"renewals",True):
+                await update.message.reply_text("Renewal reminders enabled. /stop to unsubscribe.")
+            else: await update.message.reply_text("Please /start first.")
+
+    async def stop(self,update,ctx):
+        if private(update):
+            uid=update.effective_user.id
+            with self.db() as c,c.transaction():
+                c.execute("SELECT pg_advisory_xact_lock(%s)",(uid,))
+                c.execute("""UPDATE tgsub1_private_users SET broadcast_opt_in=false,renewal_opt_in=false,
+                    broadcast_declined=true,renewal_declined=true WHERE user_id=%s""",(uid,))
+            await update.message.reply_text("Announcements and renewal reminders stopped. Your membership is unchanged.")
 
     def details(self, uid):
         with self.db() as c:
@@ -137,13 +190,18 @@ class MemberMessaging:
         if not private(update):
             return
         uid = update.effective_user.id
-        self.register(uid)
-        await update.message.reply_text(
-          "Welcome! View your membership details here.\n\n"
-          "Updates: opt in to occasional channel announcements.\n"
-          "Renewal reminders: opt in to a reminder 3 days before expiry.\n"
-          "Both are optional and can be turned off anytime.",
+        self.register(uid,disclosed=getattr(ctx,"args",[])==["member_updates"])
+        name=update.effective_user.first_name or "member"
+        await update.message.reply_text(f"Welcome to Winston, {name}.\n\nManage your membership with ease.",
           reply_markup=self.user_menu(uid))
+        try:
+            if getattr(ctx,"bot",None):
+                await ctx.bot.set_my_commands([BotCommand("start","Open membership menu"),
+                    BotCommand("mysubscription","View your subscription"),BotCommand("subscribe","Enable announcements"),
+                    BotCommand("reminders","Enable renewal reminders"),BotCommand("stop","Stop announcements and reminders"),
+                    BotCommand("help","About membership notifications")],scope=BotCommandScopeChat(uid))
+        except Exception:
+            pass  # Menu remains functional even when command registration fails.
 
     async def mysubscription(self, update, ctx):
         if private(update):
@@ -159,6 +217,12 @@ class MemberMessaging:
         parts=q.data.split(":")
         if parts[1]=="details" and len(parts)==2:
             text=self.details(uid)
+        elif parts[1]=="expiry" and len(parts)==2:
+            text=self.expiry_details(uid)
+        elif parts[1]=="receipt" and len(parts)==2:
+            text=await self.own_receipt(ctx.bot,uid)
+        elif parts[1]=="renew" and len(parts)==2:
+            text="Renewal contact is currently unavailable. Please contact the channel admin."
         elif len(parts)==3 and parts[1] in ("updates","renewals") and parts[2] in ("0","1"):
             if not self.set_preference(uid,parts[1],parts[2]=="1"):
                 await q.answer("Please /start first",show_alert=True)
