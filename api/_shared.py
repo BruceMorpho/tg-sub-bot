@@ -1002,12 +1002,13 @@ def bot_users_page(page):
         pages=max(1,-(-total//PAGE_SIZE))
         page=min(max(0,page),pages-1)
         rows=c.execute("""SELECT p.user_id,COALESCE(s.name,j.name),
-            CASE WHEN s.user_id IS NOT NULL AND s.expires_at IS NULL THEN 'Lifetime'
+            CASE WHEN s.user_id IS NOT NULL AND s.expires_at IS NULL THEN 'Active'
                  WHEN s.expires_at>now() THEN 'Active'
                  WHEN s.user_id IS NOT NULL THEN 'Expired'
                  WHEN j.user_id IS NOT NULL THEN 'Pending'
                  ELSE 'No current subscription' END,
-            p.blocked_at IS NOT NULL,p.broadcast_opt_in,p.renewal_opt_in
+            p.blocked_at IS NOT NULL,p.started_at,
+            CASE WHEN s.user_id IS NOT NULL AND s.expires_at IS NULL THEN 'Lifetime' ELSE s.plan_label END
             FROM tgsub1_private_users p
             LEFT JOIN subscriptions s ON s.user_id=p.user_id
             LEFT JOIN tgsub1_pending_subscriptions j ON j.user_id=p.user_id
@@ -1019,11 +1020,14 @@ def bot_users_page(page):
 
 async def show_bot_users(message,page,edit=False):
     rows,total,blocked,updates,reminders,page,pages=bot_users_page(page)
-    text=(f"Bot Users ({total})\nPage {page+1}/{pages}\n"
-          f"Blocked (known): {blocked} | Updates: {updates} | Reminders: {reminders}\n\n")
-    for uid,name,status,is_blocked,updates_on,reminders_on in rows:
+    text=(f"Bot Users ({total})\n\n"
+          f"Recorded blocked: {blocked} | Announcements ON: {updates} | Reminders ON: {reminders}\n\n"
+          f"Page {page+1}/{pages} · private bot starts only\n\n")
+    for uid,name,status,is_blocked,started_at,plan in rows:
         display=" ".join(str(name or "Name not recorded").split())[:100]
-        text+=f"{display} · {status}\nID: {uid} | {'Blocked' if is_blocked else 'Started'}\n\n"
+        channel_status=f"{status} · {plan}" if plan else status
+        text+=(f"{display}\nID: {uid} | {'Blocked' if is_blocked else 'Not known blocked'}\n"
+               f"Started: {fmt(started_at)}\nChannel: {channel_status}\n\n")
     if not rows:
         text+="No private bot starts recorded yet."
     nav=[]
