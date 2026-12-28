@@ -330,7 +330,13 @@ def test_receipt_prepares_dates_never_dms_subscriber(monkeypatch):
     tg.send_message.assert_not_awaited()
     assert "https://t.me/example_bot" in text and "Thank you for subscribing!" in text
     assert any(x.url == "tg://user?id=301" for row in bot.receipt_buttons(301,name,text).inline_keyboard for x in row)
-    assert not any("copy_text" in x.to_dict() for row in bot.receipt_buttons(301,name,text).inline_keyboard for x in row)
+    compact=bot.receipt_buttons(301,name,text).inline_keyboard[0][0]
+    assert compact.text=="Copy Compact Receipt"
+    copied=compact.to_dict()["copy_text"]["text"]
+    assert len(copied)<=256 and all(k in copied for k in ("Channel","Name","Plan","Activated","Start","Expiry","https://t.me/example_bot?start=member_updates","/stop"))
+    assert bot.receipt_buttons(301,name,"Exact short receipt").inline_keyboard[0][0].to_dict()["copy_text"]["text"]=="Exact short receipt"
+    huge=text.replace("Example channel","X"*300)
+    assert not any("copy_text" in b.to_dict() for row in bot.receipt_buttons(301,name,huge).inline_keyboard for b in row)
     bot.apply_plan(301,"Member","M1",bot.new_action())
     assert asyncio.run(bot.prepare_receipt(tg,301,action))[0]=="changed"
     tg.send_message.assert_not_awaited()
@@ -704,3 +710,62 @@ def test_winston_compact_member_menu_receipts_and_commands(monkeypatch):
     assert mm.preferences(701)==(True,True)
     with bot.db() as c:
         assert c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()==before
+
+
+@pytest.mark.usefixtures("clean")
+def test_copy_receipt_entrypoint_and_profile_fallback(monkeypatch):
+    from telegram.error import BadRequest
+    monkeypatch.setattr(bot,"_channel_title",None)
+    action=bot.new_action()
+    bot.apply_plan(301,"Member","M1",action)
+    tg=SimpleNamespace(username="example_bot",get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
+    reply=AsyncMock(side_effect=[BadRequest("BUTTON_USER_INVALID"),None])
+    msg=SimpleNamespace(reply_text=reply)
+    q=SimpleNamespace(data=f"t:301:{action}",answer=AsyncMock(),message=msg)
+    upd=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(type="private"))
+    asyncio.run(bot.on_button(upd,SimpleNamespace(bot=tg)))
+    assert reply.await_count==2
+    first,second=reply.await_args_list
+    assert first.args[0]==second.args[0]
+    assert second.kwargs["reply_markup"].inline_keyboard[0][0].text=="Copy Compact Receipt"
+    assert not any(b.url for row in second.kwargs["reply_markup"].inline_keyboard for b in row)
+    tg.send_message.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("clean")
+def test_bot_users_menu_entrypoint_only_started_and_admin_guard():
+    mm=bot.member_messaging
+    bot.apply_plan(301,"Example (@example)","M1",bot.new_action())
+    bot.apply_plan(302,"Never started","M3",bot.new_action())
+    bot.record_pending(303,"Join only")
+    for uid in (301,304,305,306,307,308,309,310,311,42):
+        mm.register(uid)
+    mm.set_preference(301,"updates",True)
+    with bot.db() as c:
+        c.execute("UPDATE tgsub1_private_users SET blocked_at=now() WHERE user_id=304")
+        c.execute("UPDATE tgsub1_private_users SET started_at=now() WHERE user_id!=42")
+        before=c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()
+        prefs=c.execute("SELECT * FROM tgsub1_private_users ORDER BY user_id").fetchall()
+    btn=next(b for row in bot.menu().inline_keyboard for b in row if b.text=="Bot Users")
+    msg=SimpleNamespace(edit_text=AsyncMock())
+    q=SimpleNamespace(data=btn.callback_data,answer=AsyncMock(),message=msg)
+    upd=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(type="private"))
+    tg=SimpleNamespace(send_message=AsyncMock())
+    ctx=SimpleNamespace(bot=tg)
+    asyncio.run(bot.on_button(upd,ctx))
+    args=msg.edit_text.call_args
+    assert "Bot Users (9)" in args.args[0] and "Blocked (known): 1" in args.args[0]
+    assert "Example (@example)" in args.args[0] and "ID: 301" in args.args[0]
+    assert "Never started" not in args.args[0] and "Join only" not in args.args[0]
+    q.data="d:bot_users:1"
+    asyncio.run(bot.on_button(upd,ctx))
+    assert "Page 2/2" in msg.edit_text.call_args.args[0]
+    assert "ID: 311" in msg.edit_text.call_args.args[0]
+    msg.edit_text.reset_mock()
+    upd.effective_user.id=43
+    asyncio.run(bot.on_button(upd,ctx))
+    msg.edit_text.assert_not_awaited()
+    tg.send_message.assert_not_awaited()
+    with bot.db() as c:
+        assert c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()==before
+        assert c.execute("SELECT * FROM tgsub1_private_users ORDER BY user_id").fetchall()==prefs
