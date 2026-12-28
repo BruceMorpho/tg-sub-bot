@@ -692,7 +692,7 @@ def is_admin(update: Update) -> bool:
 # ------------------------------------------------- dashboard & member administration
 
 
-member_messaging = MemberMessaging(db, ADMIN_IDS, TZ.key, fmt, CHANNEL_ID, renewal_text, prepare_receipt)
+member_messaging = MemberMessaging(db, ADMIN_IDS, TZ.key, fmt, CHANNEL_ID, renewal_text, prepare_receipt, channel_title)
 
 
 async def send_member_renewal_notices(bot):
@@ -1377,7 +1377,7 @@ class CachedIdentityBot(ExtBot):
 def build_app() -> Application:
     app = Application.builder().bot(CachedIdentityBot(BOT_TOKEN)).updater(None).build()
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(CallbackQueryHandler(member_messaging.user_callback, pattern=r"^mb:(?:details|expiry|receipt|renew|(?:updates|renewals):[01])$"))
+    app.add_handler(CallbackQueryHandler(member_messaging.user_callback, pattern=r"^mb:(?:home|details|expiry|receipt|renew|(?:updates|renewals):[01])$"))
     app.add_handler(CallbackQueryHandler(member_messaging.broadcast_callback,pattern=r"^bc:(?:send|continue|retry|cancel):[a-f0-9]{16}$"))
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunxtw]:"))
     app.add_handler(CommandHandler("start", start))

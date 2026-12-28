@@ -75,7 +75,7 @@ def classify_error(e):
 
 
 class MemberMessaging:
-    def __init__(self, db, admin_ids, timezone_label, fmt, channel_id, renewal_text, receipt_reader=None):
+    def __init__(self, db, admin_ids, timezone_label, fmt, channel_id, renewal_text, receipt_reader=None, channel_reader=None):
         self.db = db
         self.admin_ids = admin_ids
         self.timezone_label = timezone_label
@@ -83,6 +83,7 @@ class MemberMessaging:
         self.channel_id = channel_id
         self.renewal_text = renewal_text
         self.receipt_reader = receipt_reader
+        self.channel_reader = channel_reader
 
     def register(self, uid, disclosed=False):
         # Existing preferences are preserved, including all legacy false values.
@@ -105,15 +106,51 @@ class MemberMessaging:
                        WHERE user_id=%s AND blocked_at IS NULL RETURNING user_id""",
                     (value,not value,uid)).fetchone())
 
-    def contact_url(self):
-        contact=self.contact()
-        return f"https://t.me/{contact}?text="+quote("I want to renew my subscription.",safe="") if contact else None
+    def renewal_draft(self, channel, expiry, plan):
+        if expiry is None:
+            return f"Hi, I have a lifetime plan and would like to discuss my membership.\n\nChannel: {channel}\nPlan: Lifetime\nExpiry: No expiry"
+        date=self.fmt(expiry).split(",",1)[0]
+        return f"Hi, I want to renew my plan.\n\nChannel: {channel}\nPlan: {plan or 'Not recorded'}\nExpiry: {date}"
 
-    def user_menu(self, uid):
-        url=self.contact_url()
-        renew=InlineKeyboardButton("Renew Plan",url=url) if url else button("Renew Plan","mb:renew")
+    def contact_url(self,contact,draft):
+        return f"https://t.me/{contact}?text="+quote(draft,safe="") if contact else None
+
+    def user_menu(self):
         return keyboard([[button("My Subscription", "mb:details"),button("Expiry Date","mb:expiry")],
-                         [button("My Receipt","mb:receipt"),renew]])
+                         [button("My Receipt","mb:receipt"),button("Renew Plan","mb:renew")]])
+
+    @staticmethod
+    def welcome(name):
+        return f"Welcome to Winston, {name or 'member'}.\n\nManage your membership with ease."
+
+    async def renewal_menu(self,uid,bot):
+        contact=self.contact()
+        if not contact:
+            return "Renewal contact is currently unavailable. Please contact the channel admin.", keyboard([[button("Back","mb:home")]])
+        with self.db() as c:
+            record=c.execute("SELECT expires_at,plan_label FROM subscriptions WHERE user_id=%s",(uid,)).fetchone()
+            if record is None:
+                recent=c.execute("SELECT expires_at FROM tgsub1_recent_expired WHERE user_id=%s ORDER BY expires_at DESC LIMIT 1",(uid,)).fetchone()
+                if recent:
+                    record=(recent[0],None)
+        channel="Channel title unavailable"
+        if self.channel_reader:
+            try:
+                channel=await self.channel_reader(bot)
+            except Exception:
+                pass
+        choices=(("1 Month","₹199"),("3 Months","₹399"),("6 Months","₹599"),("Lifetime","₹1,299"))
+        buttons=[]
+        for selected,price in choices:
+            if record is None:
+                draft=f"Hi, I want to subscribe.\n\nChannel: {channel}\nPlan: {selected}\nPrice: {price}"
+            else:
+                expiry,plan=record
+                current="Lifetime" if expiry is None else (plan or "Not recorded")
+                date="No expiry" if expiry is None else self.fmt(expiry).split(",",1)[0]
+                draft=f"Hi, I want to renew my plan.\n\nChannel: {channel}\nCurrent Plan: {current}\nExpiry: {date}\nRenew for: {selected}\nPrice: {price}"
+            buttons.append(InlineKeyboardButton(f"{selected} · {price}",url=self.contact_url(contact,draft)))
+        return "Choose your renewal plan.",keyboard([buttons[:2],buttons[2:],[button("Back","mb:home")]])
 
     def expiry_details(self,uid):
         with self.db() as c:
@@ -192,8 +229,8 @@ class MemberMessaging:
         uid = update.effective_user.id
         self.register(uid,disclosed=getattr(ctx,"args",[])==["member_updates"])
         name=update.effective_user.first_name or "member"
-        await update.message.reply_text(f"Welcome to Winston, {name}.\n\nManage your membership with ease.",
-          reply_markup=self.user_menu(uid))
+        await update.message.reply_text(self.welcome(name),
+          reply_markup=self.user_menu())
         try:
             if getattr(ctx,"bot",None):
                 await ctx.bot.set_my_commands([BotCommand("start","Open membership menu"),
@@ -206,7 +243,7 @@ class MemberMessaging:
     async def mysubscription(self, update, ctx):
         if private(update):
             uid=update.effective_user.id
-            await update.message.reply_text(self.details(uid),reply_markup=self.user_menu(uid))
+            await update.message.reply_text(self.details(uid),reply_markup=self.user_menu())
 
     async def user_callback(self, update, ctx):
         q=update.callback_query
@@ -215,14 +252,17 @@ class MemberMessaging:
             return
         uid=q.from_user.id
         parts=q.data.split(":")
-        if parts[1]=="details" and len(parts)==2:
+        markup=self.user_menu()
+        if parts[1]=="home" and len(parts)==2:
+            text=self.welcome(update.effective_user.first_name)
+        elif parts[1]=="details" and len(parts)==2:
             text=self.details(uid)
         elif parts[1]=="expiry" and len(parts)==2:
             text=self.expiry_details(uid)
         elif parts[1]=="receipt" and len(parts)==2:
             text=await self.own_receipt(ctx.bot,uid)
         elif parts[1]=="renew" and len(parts)==2:
-            text="Renewal contact is currently unavailable. Please contact the channel admin."
+            text,markup=await self.renewal_menu(uid,ctx.bot)
         elif len(parts)==3 and parts[1] in ("updates","renewals") and parts[2] in ("0","1"):
             if not self.set_preference(uid,parts[1],parts[2]=="1"):
                 await q.answer("Please /start first",show_alert=True)
@@ -234,7 +274,7 @@ class MemberMessaging:
             return
         await q.answer()
         try:
-            await q.edit_message_text(text,reply_markup=self.user_menu(uid))
+            await q.edit_message_text(text,reply_markup=markup)
         except BadRequest as e:
             if "message is not modified" not in str(e).lower():
                 raise
@@ -523,7 +563,7 @@ class MemberMessaging:
             if plan:
                 msg=msg.replace("Expiry:",f"Plan: {plan}\nExpiry:",1)
             markup=(keyboard([[InlineKeyboardButton("Contact Admin",
-                   url=f"https://t.me/{contact}?text="+quote("I want to renew my subscription.",safe=""))]])
+                   url=self.contact_url(contact,self.renewal_draft(channel,expiry,plan)))]])
                    if contact else None)
             delay=0
             try:
