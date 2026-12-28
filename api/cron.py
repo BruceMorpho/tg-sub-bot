@@ -14,6 +14,7 @@ try:
         expiring_soon,
         send_expiry_alerts,
         send_pending_reminder,
+        send_member_renewal_notices,
         backup_daily,
         report_failure,
     )
@@ -26,6 +27,7 @@ except ImportError:
         expiring_soon,
         send_expiry_alerts,
         send_pending_reminder,
+        send_member_renewal_notices,
         backup_daily,
         report_failure,
     )
@@ -72,6 +74,12 @@ async def run():
             pending = await send_pending_reminder(bot)
         except Exception as e:
             await report_failure("Pending approval reminder", e)
+        # User reminders are independent, optional, once per expiry, and never
+        # interfere with expiry removal or existing manual admin notices.
+        try:
+            await send_member_renewal_notices(bot)
+        except Exception as e:
+            await report_failure("Member renewal notices", e)
     return {"removed": len(removed), "failed": len(failed), "pending": pending}
 
 

@@ -15,6 +15,11 @@ from zoneinfo import ZoneInfo
 import psycopg
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, User, BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 from telegram.error import BadRequest, Forbidden
+try:
+    from _member_messaging import MemberMessaging, initialize as initialize_member_messaging
+except ImportError:
+    from api._member_messaging import MemberMessaging, initialize as initialize_member_messaging
+
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -94,6 +99,7 @@ def db():
                 c.execute("""CREATE TABLE IF NOT EXISTS tgsub1_recent_expired (
                     user_id BIGINT NOT NULL, name TEXT, expires_at TIMESTAMPTZ NOT NULL,
                     PRIMARY KEY (user_id,expires_at))""")
+                initialize_member_messaging(c)
             _ready = True
         except Exception:
             c.close()
@@ -558,12 +564,14 @@ def receipt_text(name, exp) -> str:
         return f"Hi {plain_name(name)}, your subscription is active. Expiry: {date}. Thank you!"
 
 
-def detailed_receipt(channel, plan, assigned, start, expiry, name):
+def detailed_receipt(channel, plan, assigned, start, expiry, name, bot_username):
     uname = username_of(name)
     display_name = f"@{uname}" if uname else " ".join(plain_name(name).split())
-    return (f"🧾 Subscription Receipt\n\nChannel: {channel}\nName: {display_name}\nPlan: {plan}\n"
+    return (f"Subscription Receipt🧾\n\nChannel: {channel}\nName: {display_name}\nPlan: {plan}\n"
             f"Activated: {fmt(assigned)} ({TZ.key})\nStart: {fmt(start)}\n"
-            f"Expiry: {fmt(expiry)}\n\nThank you!")
+            f"Expiry: {fmt(expiry)}\n\n"
+            "Please start our official bot to stay updated about your membership and renewals.\n"
+            f"👉 https://t.me/{bot_username}\n\nThank you for subscribing!")
 
 
 _channel_title = None
@@ -592,6 +600,9 @@ def receipt_buttons(uid, name, text, copy_label="Copy receipt"):
 async def prepare_receipt(bot, uid, token):
     """Read exact saved receipt data; only the admin sends the message."""
     title = await channel_title(bot)
+    bot_username=bot.username
+    if not bot_username or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}",bot_username):
+        raise RuntimeError("Bot username unavailable")
     with db() as c:
         row = c.execute("""SELECT created_at,receipt_plan,receipt_start,receipt_expiry
                            FROM tgsub1_subscription_actions WHERE action_id=%s AND user_id=%s""",
@@ -603,7 +614,7 @@ async def prepare_receipt(bot, uid, token):
         if not current or current[1] != expiry:
             return "changed", None, None
         name = current[0] or str(uid)
-        return "ready", detailed_receipt(title,plan,assigned,start,expiry,name), name
+        return "ready", detailed_receipt(title,plan,assigned,start,expiry,name,bot_username), name
 
 
 def chat_button(label: str, uid: int, name, text: str) -> InlineKeyboardButton:
@@ -681,6 +692,13 @@ def is_admin(update: Update) -> bool:
 # ------------------------------------------------- dashboard & member administration
 
 
+member_messaging = MemberMessaging(db, ADMIN_IDS, TZ.key, fmt, CHANNEL_ID, renewal_text)
+
+
+async def send_member_renewal_notices(bot):
+    return await member_messaging.send_renewal_notices(bot,await channel_title(bot))
+
+
 def menu():
     return InlineKeyboardMarkup(
         [
@@ -693,6 +711,7 @@ def menu():
                 InlineKeyboardButton("⏳ Expiring soon", callback_data="d:expiring"),
             ],
             [InlineKeyboardButton("🕘 Recently expired (7 days)", callback_data="d:recent_expired:0")],
+            [InlineKeyboardButton("📢 Broadcast", callback_data="d:broadcast")],
             [
                 InlineKeyboardButton("➕ Add / renew", callback_data="d:add"),
                 InlineKeyboardButton("🔎 Find", callback_data="d:find"),
@@ -979,6 +998,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 buttons.append(nav)
             buttons.append([back()])
             await render(q.message,text,InlineKeyboardMarkup(buttons),True)
+        elif view == "broadcast":
+            await render(q.message,"📢 Broadcast\n\nSend text, photo, video or a file. Reply to it with /broadcast.",InlineKeyboardMarkup([[back()]]),True)
         elif view == "add":
             await render(
                 q.message,
@@ -1054,7 +1075,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if action == "t":
         result, receipt, name = await prepare_receipt(ctx.bot, uid, ":".join(parts[2:]))
         if result == "ready":
-            text = "Receipt ready. Send it from your own Telegram account.\n\n" + receipt
+            # Standalone receipt stays easy to copy with Telegram native long-press,
+            # even when the bot link makes it longer than copy_text API limit.
+            text = receipt
             try:
                 await q.message.reply_text(text,reply_markup=receipt_buttons(uid,name,receipt))
             except BadRequest:
@@ -1147,6 +1170,8 @@ ADMIN_COMMANDS = [
     BotCommand("add","Add or renew a subscription"),
     BotCommand("revoke","Remove a subscriber now"),
     BotCommand("export","Export subscriber records"),
+    BotCommand("broadcast","Reply to a message to broadcast"),
+    BotCommand("renewalcontact","Set personal renewal contact"),
 ]
 _command_menu_cache = {}
 
@@ -1158,7 +1183,7 @@ async def ensure_command_menu(bot, admin_id):
     try:
         await asyncio.gather(
             bot.set_my_commands(ADMIN_COMMANDS,scope=BotCommandScopeChat(admin_id)),
-            bot.set_my_commands([BotCommand("start","Start the bot")],scope=BotCommandScopeDefault()),
+            bot.set_my_commands([BotCommand("start","Start the bot"),BotCommand("mysubscription","View your subscription")],scope=BotCommandScopeDefault()),
         )
         _command_menu_cache[admin_id] = now
     except Exception as e:
@@ -1173,7 +1198,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         await ensure_command_menu(ctx.bot, update.effective_chat.id)
     else:
-        await update.message.reply_text("This bot manages channel subscriptions.")
+        await member_messaging.user_start(update,ctx)
 
 
 async def stats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1352,6 +1377,8 @@ class CachedIdentityBot(ExtBot):
 def build_app() -> Application:
     app = Application.builder().bot(CachedIdentityBot(BOT_TOKEN)).updater(None).build()
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(member_messaging.user_callback, pattern=r"^mb:(?:details|(?:updates|renewals):[01])$"))
+    app.add_handler(CallbackQueryHandler(member_messaging.broadcast_callback,pattern=r"^bc:(?:send|continue|retry|cancel):[a-f0-9]{16}$"))
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunxtw]:"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stats", stats_cmd))
@@ -1362,5 +1389,8 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("revoke", revoke_cmd))
     app.add_handler(CommandHandler("pending", pending_cmd))
+    app.add_handler(CommandHandler("mysubscription",member_messaging.mysubscription))
+    app.add_handler(CommandHandler("broadcast",member_messaging.broadcast))
+    app.add_handler(CommandHandler("renewalcontact",member_messaging.set_contact))
     app.add_error_handler(capture_processing_error)
     return app
