@@ -754,8 +754,10 @@ def test_bot_users_menu_entrypoint_only_started_and_admin_guard():
     ctx=SimpleNamespace(bot=tg)
     asyncio.run(bot.on_button(upd,ctx))
     args=msg.edit_text.call_args
-    assert "Bot Users (9)" in args.args[0] and "Blocked (known): 1" in args.args[0]
-    assert "Example (@example)" in args.args[0] and "ID: 301" in args.args[0]
+    assert "Bot Users (9)\n\nRecorded blocked: 1 | Announcements ON: 1 | Reminders ON: 8\n\nPage 1/2 · private bot starts only" in args.args[0]
+    assert "Example (@example)\nID: 301 | Not known blocked\nStarted:" in args.args[0]
+    assert "Channel: Active · 1 month" in args.args[0]
+    assert "ID: 304 | Blocked" in args.args[0]
     assert "Never started" not in args.args[0] and "Join only" not in args.args[0]
     q.data="d:bot_users:1"
     asyncio.run(bot.on_button(upd,ctx))
