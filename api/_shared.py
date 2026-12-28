@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, User, BotCommand, BotCommandScopeChat, BotCommandScopeDefault
-from telegram.error import BadRequest, Forbidden
+from telegram.error import BadRequest, Forbidden, TelegramError
 try:
     from _member_messaging import MemberMessaging, initialize as initialize_member_messaging
 except ImportError:
@@ -1456,14 +1456,103 @@ async def pending_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await pending_page_ui(update.message)
 
 
+# Only exact, documented recipient-specific reasons are terminal. Never
+# acknowledge a channel/admin-rights error or a transport timeout as success.
+_PRIVATE_DELIVERY_METHODS = frozenset({
+    "sendMessage", "editMessageText", "sendDocument", "copyMessage",
+    "sendPhoto", "sendVideo", "sendAudio", "sendAnimation", "sendVoice",
+})
+_DIAGNOSTIC_METHODS = _PRIVATE_DELIVERY_METHODS | {
+    "getMe", "getChat", "getChatMember", "banChatMember", "unbanChatMember",
+    "answerCallbackQuery", "setMyCommands", "deleteMessage",
+}
+_TERMINAL_RECIPIENT_REASONS = {
+    "bot was blocked by the user": "blocked",
+    "user is deactivated": "deactivated",
+    "bot can't initiate conversation with a user": "cannot_initiate",
+}
+
+
+def terminal_recipient_reason(error):
+    if not isinstance(error, Forbidden):
+        return None
+    reason = str(error).strip().lower().removeprefix("forbidden: ").rstrip(".")
+    return _TERMINAL_RECIPIENT_REASONS.get(reason)
+
+
+def record_private_unreachable(uid):
+    # Existing registry only: preserve subscriptions, all preferences, and
+    # explicit opt-outs. A fresh /start already clears blocked_at.
+    with db() as c, c.transaction():
+        lock_user(c, uid)
+        c.execute("""UPDATE tgsub1_private_users SET blocked_at=COALESCE(blocked_at,now())
+                     WHERE user_id=%s""", (uid,))
+
+
+def update_kind(update):
+    if getattr(update, "callback_query", None):
+        return "callback"
+    if getattr(update, "chat_member", None):
+        return "channel_membership"
+    if getattr(update, "message", None):
+        return "message"
+    return "other"
+
+
 async def capture_processing_error(update, ctx):
-    ctx.application.bot_data.setdefault("processing_errors", []).append(ctx.error)
+    error = ctx.error
+    method, target = getattr(error, "_winston_outbound", (None, None))
+    reason = terminal_recipient_reason(error)
+    chat = getattr(update, "effective_chat", None)
+    user = getattr(update, "effective_user", None)
+    # Match the outbound chat to the incoming private chat and its owner:
+    # a failure elsewhere in the same update is not an own-response failure.
+    own_response = bool(chat and user and chat.type == "private"
+                        and chat.id == user.id == target
+                        and method in _PRIVATE_DELIVERY_METHODS)
+    if reason and own_response:
+        if reason in ("blocked", "deactivated") and user.id not in ADMIN_IDS:
+            try:
+                record_private_unreachable(user.id)
+            except Exception as persistence_error:
+                # PTB catches errors thrown by error handlers; explicitly
+                # propagate failed persistence into the webhook's 503 path.
+                ctx.application.bot_data.setdefault("processing_errors", []).append(persistence_error)
+                print("webhook terminal recipient registry update failed")
+                return
+        # Telegram definitively refused this response. Replaying the entire
+        # update cannot deliver it and can repeat previously completed actions.
+        # Log failure explicitly; HTTP 200 acknowledges only update consumption.
+        print(f"webhook terminal private delivery: kind={update_kind(update)} "
+              f"method={method} reason={reason} delivery=refused")
+        return
+    print(f"webhook handler failure: kind={update_kind(update)} "
+          f"method={method if method in _DIAGNOSTIC_METHODS else 'unknown'} "
+          f"error={type(error).__name__} terminal_reason={reason or 'none'}")
+    ctx.application.bot_data.setdefault("processing_errors", []).append(error)
 
 
 _bot_identity = None
 
 
 class CachedIdentityBot(ExtBot):
+    async def _do_post(self, endpoint, data, **kwargs):
+        try:
+            return await super()._do_post(endpoint, data, **kwargs)
+        except TelegramError as error:
+            # Attached only to this exception in memory. Never print IDs, raw
+            # error strings, payloads, request URLs, tokens or user content.
+            target = data.get("chat_id")
+            target = target if type(target) is int else None
+            method = endpoint if endpoint in _DIAGNOSTIC_METHODS else "other"
+            error._winston_outbound = (method, target)
+            scope = ("channel" if target == CHANNEL_ID else
+                     "private" if target is not None and target > 0 else "unknown")
+            reason = terminal_recipient_reason(error) or "none"
+            print(f"Telegram API failure: method={method} scope={scope} "
+                  f"error={type(error).__name__} terminal_reason={reason}")
+            raise
+
     async def get_me(self, **kwargs):
         global _bot_identity
         now = time.monotonic()
