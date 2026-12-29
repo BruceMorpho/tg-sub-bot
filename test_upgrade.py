@@ -326,17 +326,21 @@ def test_receipt_prepares_dates_never_dms_subscriber(monkeypatch):
     tg=SimpleNamespace(username="example_bot",get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
     outcome,text,name=asyncio.run(bot.prepare_receipt(tg,301,action))
     assert outcome=="ready"
-    assert "Example channel" in text and "Activated:" in text and "Start:" in text and "Expiry:" in text
+    assert "Example channel" in text and "Activated:" not in text and "Start:" in text and "Expiry:" in text
     tg.send_message.assert_not_awaited()
-    assert "https://t.me/example_bot" in text and "Thank you for subscribing!" in text
+    assert "https://t.me/example_bot" in text and "Thank you for subscribing!" not in text
+    assert "Start our official membership bot for subscription details, renewals, reminders and channel updates: " in text
+    assert '<a href="https://t.me/example_bot?start=member_updates">Start Winston Bot</a>' in bot.receipt_html(text)
     assert any(x.url == "tg://user?id=301" for row in bot.receipt_buttons(301,name,text).inline_keyboard for x in row)
     compact=bot.receipt_buttons(301,name,text).inline_keyboard[0][0]
     assert compact.text=="Copy Compact Receipt"
     copied=compact.to_dict()["copy_text"]["text"]
-    assert len(copied)<=256 and all(k in copied for k in ("Channel","Name","Plan","Activated","Start","Expiry","https://t.me/example_bot?start=member_updates","/stop"))
+    assert len(copied)<=256 and all(k in copied for k in ("Channel","Name","Plan","Start","Expiry","https://t.me/example_bot?start=member_updates","announcements"))
     assert bot.receipt_buttons(301,name,"Exact short receipt").inline_keyboard[0][0].to_dict()["copy_text"]["text"]=="Exact short receipt"
     huge=text.replace("Example channel","X"*300)
-    assert not any("copy_text" in b.to_dict() for row in bot.receipt_buttons(301,name,huge).inline_keyboard for b in row)
+    huge_buttons=bot.receipt_buttons(301,name,huge,manual_callback="y:301:"+action).inline_keyboard
+    assert not any("copy_text" in b.to_dict() for row in huge_buttons for b in row)
+    assert huge_buttons[0][0].text=="Show plain-text receipt"
     bot.apply_plan(301,"Member","M1",bot.new_action())
     assert asyncio.run(bot.prepare_receipt(tg,301,action))[0]=="changed"
     tg.send_message.assert_not_awaited()
@@ -737,6 +741,9 @@ def test_copy_receipt_entrypoint_and_profile_fallback(monkeypatch):
     assert reply.await_count==2
     first,second=reply.await_args_list
     assert first.args[0]==second.args[0]
+    assert first.kwargs["parse_mode"]=="HTML" and first.kwargs["disable_web_page_preview"] is True
+    assert '<a href="https://t.me/example_bot?start=member_updates">Start Winston Bot</a>' in first.args[0]
+    assert "Activated:" not in first.args[0]
     assert second.kwargs["reply_markup"].inline_keyboard[0][0].text=="Copy Compact Receipt"
     assert not any(b.url for row in second.kwargs["reply_markup"].inline_keyboard for b in row)
     tg.send_message.assert_not_awaited()
@@ -884,7 +891,32 @@ def test_compact_private_receipt_legacy_current_renewal_and_admin_unchanged(monk
     assert "Plan: Lifetime" in life and "Expiry: Never (Lifetime)" in life
     status,admin_text,_=asyncio.run(bot.prepare_receipt(tg,812,"renewed"))
     assert status=="ready" and "https://t.me/example_bot?start=member_updates" in admin_text
-    assert "Thank you for subscribing!" in admin_text and "Activated:" in admin_text
+    assert "Thank you for subscribing!" not in admin_text and "Activated:" not in admin_text
+    assert bot.receipt_html(admin_text)==renewal
     with bot.db() as c:
         assert c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()==before
         assert c.execute("SELECT * FROM tgsub1_subscription_actions ORDER BY action_id").fetchall()==actions
+
+@pytest.mark.usefixtures("clean")
+def test_admin_plain_receipt_fallback_is_read_only_and_admin_guarded(monkeypatch):
+    monkeypatch.setattr(bot,"_channel_title",None)
+    token=bot.new_action()
+    bot.apply_plan(851,"Name & <tag>","M1",token)
+    tg=SimpleNamespace(username="example_bot",get_chat=AsyncMock(return_value=SimpleNamespace(title="Example <channel>")),send_message=AsyncMock())
+    msg=SimpleNamespace(reply_text=AsyncMock())
+    q=SimpleNamespace(data=f"y:851:{token}",answer=AsyncMock(),message=msg)
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(type="private"))
+    ctx=SimpleNamespace(bot=tg)
+    with bot.db() as c:
+        before=c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()
+    asyncio.run(bot.on_button(update,ctx))
+    assert "Name & <tag>" in msg.reply_text.call_args.args[0]
+    assert "https://t.me/example_bot?start=member_updates" in msg.reply_text.call_args.args[0]
+    assert msg.reply_text.call_args.kwargs=={"disable_web_page_preview":True}
+    msg.reply_text.reset_mock()
+    update.effective_user.id=999
+    asyncio.run(bot.on_button(update,ctx))
+    msg.reply_text.assert_not_awaited()
+    with bot.db() as c:
+        assert c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()==before
+    tg.send_message.assert_not_awaited()
