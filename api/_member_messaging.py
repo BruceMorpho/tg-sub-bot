@@ -5,6 +5,7 @@ creates a preference row. Unknown delivery outcomes are never retried because
 Telegram's copy/send API does not provide a deduplication key.
 """
 import asyncio
+import html
 import math
 import os
 import re
@@ -163,15 +164,44 @@ class MemberMessaging:
         return f"Expiry Date\n\nExpiry: {self.fmt(row[0])} ({self.timezone_label})\nDays remaining: {remaining}"
 
     async def own_receipt(self,bot,uid):
+        """Compact, private receipt for the caller's recorded subscription only.
+
+        Keep the admin receipt/link path separate and do not infer dates that
+        were never recorded for older subscriptions.
+        """
         with self.db() as c:
-            row=c.execute("""SELECT a.action_id FROM tgsub1_subscription_actions a JOIN subscriptions s USING(user_id)
-                WHERE a.user_id=%s AND a.receipt_plan IS NOT NULL AND a.receipt_start IS NOT NULL
-                AND a.receipt_expiry IS NOT DISTINCT FROM s.expires_at
-                ORDER BY a.created_at DESC LIMIT 1""",(uid,)).fetchone()
-        if row and self.receipt_reader:
-            status,text,_=await self.receipt_reader(bot,uid,row[0])
-            if status=="ready": return text
-        return self.details(uid)+"\n\nOriginal receipt unavailable."
+            row=c.execute("""SELECT s.name,s.expires_at,s.plan_label,
+                       a.receipt_start,a.receipt_plan
+                FROM subscriptions s LEFT JOIN LATERAL (
+                    SELECT created_at,receipt_start,receipt_plan
+                    FROM tgsub1_subscription_actions
+                    WHERE user_id=s.user_id AND receipt_plan IS NOT NULL
+                    AND receipt_expiry IS NOT DISTINCT FROM s.expires_at
+                    ORDER BY created_at DESC,action_id DESC LIMIT 1
+                ) a ON true WHERE s.user_id=%s""",(uid,)).fetchone()
+        if row is None:
+            return "Subscription Receipt🧾\n\nNo current subscription found."
+        name,expiry,plan,start,receipt_plan=row
+        channel="Title unavailable"
+        if self.channel_reader:
+            try:
+                channel=await self.channel_reader(bot)
+            except Exception:
+                pass  # Do not substitute a made-up title.
+        timezone_name="IST" if self.timezone_label=="Asia/Kolkata" else self.timezone_label
+        def date(value):
+            return f"{self.fmt(value)} {timezone_name}" if value is not None else "Not recorded"
+        name=" ".join(str(name or "Not recorded").split())
+        channel=" ".join(str(channel).split())
+        plan="Lifetime" if expiry is None else (plan or receipt_plan or "Not recorded")
+        lines=["Subscription Receipt🧾","",f"Channel: {html.escape(channel)}",
+               f"Name: {html.escape(name)}",f"Plan: {html.escape(plan)}",f"Start: {html.escape(date(start))}"]
+        lines.append(f"Expiry: {html.escape(date(expiry)) if expiry is not None else 'Never (Lifetime)'}")
+        username=getattr(bot,"username",None)
+        if username and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}",username):
+            lines.extend(["","Start our official membership bot for subscription details, renewals, reminders and channel updates: "
+                          f'<a href="https://t.me/{username}?start=member_updates">Start Winston Bot</a>'])
+        return "\n".join(lines)
 
     async def help(self, update, ctx):
         if private(update):
@@ -274,7 +304,8 @@ class MemberMessaging:
             return
         await q.answer()
         try:
-            await q.edit_message_text(text,reply_markup=markup)
+            options={"parse_mode":"HTML","disable_web_page_preview":True} if parts[1]=="receipt" else {}
+            await q.edit_message_text(text,reply_markup=markup,**options)
         except BadRequest as e:
             if "message is not modified" not in str(e).lower():
                 raise
