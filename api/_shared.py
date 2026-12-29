@@ -564,14 +564,30 @@ def receipt_text(name, exp) -> str:
         return f"Hi {plain_name(name)}, your subscription is active. Expiry: {date}. Thank you!"
 
 
+RECEIPT_CTA = "Start our official membership bot for subscription details, renewals, reminders and channel updates: "
+RECEIPT_URL = re.compile(r"https://t\.me/[A-Za-z][A-Za-z0-9_]{4,31}\?start=member_updates")
+
+
 def detailed_receipt(channel, plan, assigned, start, expiry, name, bot_username):
-    uname = username_of(name)
-    display_name = f"@{uname}" if uname else " ".join(plain_name(name).split())
-    return (f"Subscription Receipt🧾\n\nChannel: {channel}\nName: {display_name}\nPlan: {plan}\n"
-            f"Activated: {fmt(assigned)} ({TZ.key})\nStart: {fmt(start)}\n"
-            f"Expiry: {fmt(expiry)}\n\n"
-            "Please start our official bot for renewal reminders and occasional channel announcements. /stop anytime.\n"
-            f"👉 https://t.me/{bot_username}?start=member_updates\n\nThank you for subscribing!")
+    # The activation timestamp remains recorded, but it is not displayed.
+    tz = "IST" if TZ.key == "Asia/Kolkata" else TZ.key
+    def date(value):
+        return f"{fmt(value)} {tz}" if value is not None else "Not recorded"
+    channel, name, plan = (" ".join(str(value or "Not recorded").split())
+                           for value in (channel, name, plan))
+    if expiry is None:
+        plan = "Lifetime"
+    return (f"Subscription Receipt🧾\n\nChannel: {channel}\nName: {name}\nPlan: {plan}\n"
+            f"Start: {date(start)}\nExpiry: {date(expiry) if expiry is not None else 'Never (Lifetime)'}\n\n"
+            f"{RECEIPT_CTA}https://t.me/{bot_username}?start=member_updates")
+
+
+def receipt_html(text):
+    """Display an inline clickable label while copy payload stays plaintext."""
+    body, sep, url = text.rpartition("\n"+RECEIPT_CTA)
+    if not sep or not RECEIPT_URL.fullmatch(url):
+        return html.escape(text)
+    return html.escape(body+sep)+f'<a href="{html.escape(url,quote=True)}">Start Winston Bot</a>'
 
 
 _channel_title = None
@@ -590,42 +606,45 @@ async def channel_title(bot):
 
 
 def compact_receipt(text):
-    """Compact only our own known receipt format; never truncate essential data."""
+    """Shorten presentation only; retain all five fields and actual opt-in URL."""
     lines=text.splitlines()
+    if len(lines)!=9 or lines[0]!="Subscription Receipt🧾" or lines[1] or lines[7]:
+        return None
     fields={}
-    for key in ("Channel","Name","Plan","Activated","Start","Expiry"):
-        matches=[line[len(key)+2:] for line in lines if line.startswith(key+": ")]
-        if len(matches)!=1:
+    for key,line in zip(("Channel","Name","Plan","Start","Expiry"),lines[2:7]):
+        prefix=key+": "
+        if not line.startswith(prefix):
             return None
-        fields[key]=matches[0]
-    link=[line.removeprefix("👉 ") for line in lines
-          if re.fullmatch(r"👉 https://t\.me/[A-Za-z][A-Za-z0-9_]{4,31}\?start=member_updates",line)]
-    if not text.startswith("Subscription Receipt🧾") or len(link)!=1 or len(lines)!=13:
+        fields[key]=line[len(prefix):]
+    if not lines[8].startswith(RECEIPT_CTA):
         return None
-    tz=fields["Activated"].rpartition(" (")[2].removesuffix(")")
-    if not tz or tz!=TZ.key:
+    link=lines[8][len(RECEIPT_CTA):]
+    if not RECEIPT_URL.fullmatch(link):
         return None
-    fields["Activated"]=fields["Activated"].rpartition(" (")[0]
-    for key in ("Activated","Start","Expiry"):
-        if fields[key]=="Lifetime":
+    tz = "IST" if TZ.key == "Asia/Kolkata" else TZ.key
+    for key in ("Start","Expiry"):
+        if fields[key] in ("Not recorded","Never (Lifetime)"):
             continue
+        suffix=" "+tz
+        if not fields[key].endswith(suffix):
+            return None
         try:
-            fields[key]=datetime.strptime(fields[key],"%d %b %Y, %I:%M %p").strftime("%Y-%m-%d %H:%M")
+            fields[key]=datetime.strptime(fields[key][:-len(suffix)],"%d %b %Y, %I:%M %p").strftime("%Y-%m-%d %H:%M")+" "+tz
         except ValueError:
             return None
-    # Dates use the original local timezone; all six fields and opt-in link stay intact.
     for separator,title,instruction in (
-        (": ","Receipt🧾","Start bot for renewals & updates; /stop:"),
-        (":","Receipt","Start bot: renewals/updates; /stop:")
+        (": ","Receipt🧾","Start bot for renewals & channel announcements:"),
+        (":","Receipt","Start bot: renewals & announcements:")
     ):
         value="\n".join([title]+[f"{k}{separator}{v}" for k,v in fields.items()]
-                          +[f"TZ{separator}{tz}",instruction,link[0]])
+                          +[instruction,link])
         if 1<=len(value)<=256:
             return value
     return None
 
 
-def receipt_buttons(uid, name, text, copy_label="Copy Receipt", include_chat=True):
+def receipt_buttons(uid, name, text, copy_label="Copy Receipt", include_chat=True,
+                    manual_callback=None):
     rows = []
     if 1 <= len(text) <= 256:
         rows.append([InlineKeyboardButton(copy_label, api_kwargs={"copy_text":{"text":text}})])
@@ -633,6 +652,8 @@ def receipt_buttons(uid, name, text, copy_label="Copy Receipt", include_chat=Tru
         compact=compact_receipt(text)
         if compact:
             rows.append([InlineKeyboardButton("Copy Compact Receipt",api_kwargs={"copy_text":{"text":compact}})])
+        elif manual_callback and len(manual_callback.encode())<=64:
+            rows.append([InlineKeyboardButton("Show plain-text receipt",callback_data=manual_callback)])
     if include_chat:
         rows.append([chat_button("Open user chat", uid, name, text)])
     return InlineKeyboardMarkup(rows) if rows else None
@@ -1169,20 +1190,27 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await pending_page_ui(q.message, int(parts[1]), edit=True)
         return
     uid = int(parts[1])
-    if action == "t":
-        result, receipt, name = await prepare_receipt(ctx.bot, uid, ":".join(parts[2:]))
+    if action in ("t", "y"):
+        token=":".join(parts[2:])
+        result, receipt, name = await prepare_receipt(ctx.bot, uid, token)
         if result == "ready":
-            # Standalone receipt stays easy to copy with Telegram native long-press,
-            # even when the bot link makes it longer than copy_text API limit.
-            text = receipt
+            if action=="y":
+                # Long-press copies a literal URL even when clipboard buttons cannot fit.
+                await q.message.reply_text(receipt,disable_web_page_preview=True)
+                return
+            text=receipt_html(receipt)
+            manual=f"y:{uid}:{token}"
+            options={"parse_mode":"HTML","disable_web_page_preview":True}
             try:
-                await q.message.reply_text(text,reply_markup=receipt_buttons(uid,name,receipt))
+                await q.message.reply_text(text,reply_markup=receipt_buttons(uid,name,receipt,manual_callback=manual),**options)
             except BadRequest:
                 # Privacy-dependent profile URLs may be rejected; preserve clipboard.
                 try:
-                    await q.message.reply_text(text,reply_markup=receipt_buttons(uid,name,receipt,include_chat=False))
+                    await q.message.reply_text(text,reply_markup=receipt_buttons(uid,name,receipt,include_chat=False,manual_callback=manual),**options)
                 except BadRequest:
-                    await q.message.reply_text(text)
+                    # Retain all content and literal link for native copy if the
+                    # client/API rejects markup or clipboard controls.
+                    await q.message.reply_text(receipt,disable_web_page_preview=True)
         else:
             await q.message.reply_text("This receipt is no longer available. Open the current subscription first.")
         return
@@ -1570,7 +1598,7 @@ def build_app() -> Application:
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(member_messaging.user_callback, pattern=r"^mb:(?:home|details|expiry|receipt|renew|(?:updates|renewals):[01])$"))
     app.add_handler(CallbackQueryHandler(member_messaging.broadcast_callback,pattern=r"^bc:(?:send|continue|retry|cancel):[a-f0-9]{16}$"))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunxtw]:"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunxtwy]:"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("find", find_cmd))
