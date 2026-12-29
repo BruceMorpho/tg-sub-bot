@@ -687,12 +687,22 @@ def test_winston_compact_member_menu_receipts_and_commands(monkeypatch):
     asyncio.run(mm.user_callback(upd,ctx))
     assert callback.edit_message_text.call_args.args[0]=="Welcome to Winston, Alex.\n\nManage your membership with ease."
     assert mm.preferences(701)==(True,True)
-    assert "Activated:" in asyncio.run(mm.own_receipt(tg,701))
-    assert "Other person" not in asyncio.run(mm.own_receipt(tg,701))
+    callback.data="mb:receipt"
+    asyncio.run(mm.user_callback(upd,ctx))
+    own=callback.edit_message_text.call_args.args[0]
+    assert own==asyncio.run(mm.own_receipt(tg,701))
+    assert "Channel: Example channel" in own and "Name: Alex" in own and "Plan: 1 month" in own
+    assert "Start:" in own and "Expiry:" in own and "IST" in own
+    assert "Activated:" not in own
+    assert "Start our official membership bot for subscription details, renewals, reminders and channel updates: " in own
+    assert '<a href="https://t.me/example_bot?start=member_updates">Start Winston Bot</a>' in own
+    assert callback.edit_message_text.call_args.kwargs["parse_mode"]=="HTML"
+    assert callback.edit_message_text.call_args.kwargs["disable_web_page_preview"] is True
+    assert all(x not in own for x in ("Other person","Thank you","Please start our official bot"))
     assert "Days remaining:" in mm.expiry_details(701)
     assert "Lifetime" in mm.expiry_details(702)
     assert "No active" in mm.expiry_details(703)
-    assert "Original receipt unavailable" in asyncio.run(mm.own_receipt(tg,703))
+    assert asyncio.run(mm.own_receipt(tg,703))=="Subscription Receipt🧾\n\nNo current subscription found."
     with bot.db() as c:
         before=c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()
         c.execute("INSERT INTO tgsub1_private_users(user_id,broadcast_opt_in,renewal_opt_in) VALUES (700,false,false)")
@@ -847,3 +857,34 @@ def test_outbound_context_logs_only_allowlisted_fields(monkeypatch,capsys):
     log=capsys.readouterr().out
     assert "method=sendMessage scope=private error=TimedOut" in log
     assert all(x not in log for x in ("34567","secret","TEST_TOKEN_ONLY"))
+
+@pytest.mark.usefixtures("clean")
+def test_compact_private_receipt_legacy_current_renewal_and_admin_unchanged(monkeypatch):
+    mm=bot.member_messaging
+    monkeypatch.setattr(bot,"_channel_title",None)
+    tg=SimpleNamespace(username="example_bot",get_chat=AsyncMock(return_value=SimpleNamespace(title="Own channel & friends")))
+    # A nonmember and a merely pending member must not reveal the channel or other members.
+    bot.record_pending(811,"Pending")
+    for uid in (810,811):
+        assert asyncio.run(mm.own_receipt(tg,uid))=="Subscription Receipt🧾\n\nNo current subscription found."
+    tg.get_chat.assert_not_awaited()
+    bot.apply_plan(812,"Recorded Member","M1","first")
+    bot.apply_plan(812,"Recorded Member","M3","renewed")
+    bot.apply_plan(813,"Unrelated Person","L","other")
+    with bot.db() as c:
+        c.execute("INSERT INTO subscriptions(user_id,name,expires_at) VALUES (814,'Legacy',now()+interval '5 days')")
+        before=c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()
+        actions=c.execute("SELECT * FROM tgsub1_subscription_actions ORDER BY action_id").fetchall()
+    renewal=asyncio.run(mm.own_receipt(tg,812))
+    assert "Plan: 3 months" in renewal and "Activated:" not in renewal and "Channel: Own channel &amp; friends" in renewal
+    assert "Unrelated Person" not in renewal and "https://t.me/example_bot?start=member_updates" in renewal
+    legacy=asyncio.run(mm.own_receipt(tg,814))
+    assert "Plan: Not recorded" in legacy and "Start: Not recorded" in legacy and "Activated:" not in legacy
+    life=asyncio.run(mm.own_receipt(tg,813))
+    assert "Plan: Lifetime" in life and "Expiry: Never (Lifetime)" in life
+    status,admin_text,_=asyncio.run(bot.prepare_receipt(tg,812,"renewed"))
+    assert status=="ready" and "https://t.me/example_bot?start=member_updates" in admin_text
+    assert "Thank you for subscribing!" in admin_text and "Activated:" in admin_text
+    with bot.db() as c:
+        assert c.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()==before
+        assert c.execute("SELECT * FROM tgsub1_subscription_actions ORDER BY action_id").fetchall()==actions
